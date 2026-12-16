@@ -20,7 +20,7 @@ html, body, .window-frame { background: var(--window); }
 .nav-item:disabled { color: #adb3b9; }
 .nav-item.active::after { background: #1d2329; }
 .service-state, .version, .kicker { color: #68717a; }
-.status-panel, .quick-info, .settings-list, .log-sidebar { background: rgba(255, 255, 255, .72); }
+.overview-server-bar, .status-panel, .quick-info, .settings-list, .log-sidebar { background: rgba(255, 255, 255, .72); }
 .panel-heading, .status-copy, .progress-copy span, .progress-area p, .setting-row p, .view-header p { color: #626b74; }
 .startup-placeholder, .quick-info strong, .path-setting label { color: #303840; }
 .startup-placeholder p, .quick-info span { color: #6d7680; }
@@ -31,7 +31,7 @@ html, body, .window-frame { background: var(--window); }
 .secondary:hover:not(:disabled) { border-color: #8f98a1; background: #e4e7ea; }
 .danger { border-color: #ca7c7c; color: #8f1e1e; background: #fbe3e3; }
 .danger:hover:not(:disabled) { background: #f5cccc; }
-.path-value, .setting-control select, .log-search input { border-color: #b9c0c7; color: #303840; background: #fff; }
+.path-value, .setting-control select, .log-search input, .overview-server-bar select { border-color: #b9c0c7; color: #303840; background: #fff; }
 .settings-group h2 { color: #59636d; }
 .toggle-track { border-color: #adb5bd; background: #e1e4e7; }
 .toggle-thumb { background: #737d86; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); }
@@ -62,12 +62,14 @@ html, body, .window-frame { background: var(--window); }
 .server-card.connected { border-color: #77a9bf; background: #e8f3f8; }
 .server-card p, .server-service span, .account-intro p, .account-session p { color: #626b74; }
 .server-services { border-left-color: #d5d9dd; }
+.server-optional-note { color: #626b74; }
+.server-source-badge { border-color: #82afc4; color: #16668c; background: #e3f1f8; }
 .service-value { color: #59636d; }
 .service-value.online, .status-pill { color: #216d43; }
 .service-value.offline { color: #9d3636; }
 .icon-button { color: #626b74; background: #edf0f2; }
 .icon-button:hover { color: #151a1f; background: #dfe4e7; }
 .account-card label, .server-dialog label { color: #59636d; }
-.account-card input, .server-dialog input:not([type="hidden"]) { border-color: #b9c0c7; color: #303840; background: #fff; }
+.account-card input, .server-dialog input:not([type="hidden"]), .server-dialog select { border-color: #b9c0c7; color: #303840; background: #fff; }
 .empty-state { border-color: #b9c0c7; color: #59636d; }
 .empty-state p, .log-empty, .log-match-count { color: #7a838c; }

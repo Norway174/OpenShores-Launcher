@@ -237,6 +237,16 @@ pub fn extract_archive(archive: &Path, destination: &Path) -> ChainResult<()> {
                     }
                     let mut output = File::create(&output_path).map_err(error_string)?;
                     std::io::copy(&mut entry, &mut output).map_err(error_string)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = entry.unix_mode() {
+                        if mode & 0o111 != 0 {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &output_path,
+                                fs::Permissions::from_mode((mode & 0o777) | 0o600),
+                            );
+                        }
+                    }
                 }
             }
             Ok(())
@@ -388,6 +398,21 @@ fn walk_files(root: &Path, folder: &Path, found: &mut Vec<(PathBuf, String)>) ->
         }
     }
     Ok(())
+}
+
+pub fn list_relative_files(root: &Path) -> ChainResult<HashSet<String>> {
+    let mut found = Vec::new();
+    walk_files(root, root, &mut found)?;
+    Ok(found
+        .into_iter()
+        .filter(|(relative, _)| {
+            !relative
+                .file_name()
+                .map(|name| name.to_string_lossy().starts_with(LAUNCHER_FILE_PREFIX))
+                .unwrap_or(false)
+        })
+        .map(|(_, key)| key)
+        .collect())
 }
 
 pub fn carry_over(old: &Path, new: &Path, known: Option<&HashSet<String>>) -> ChainResult<usize> {

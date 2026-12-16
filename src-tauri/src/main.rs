@@ -50,19 +50,28 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::fs::PermissionsExt;
 
 const LAUNCHER_FILE: &str = "OpenShores-Launcher.exe";
+const LAUNCHER_APPIMAGE: &str = "OpenShores-Launcher-amd64.AppImage";
+const LAUNCHER_GITHUB_REPO: &str = "Norway174/OpenShores-Launcher";
+const LAUNCHER_RELEASES_API: &str = "https://api.github.com/repos/Norway174/OpenShores-Launcher/releases?per_page=30";
 const NEWS_ITEMS: usize = 4;
 const LOGIN_NEEDED: &str = "Log in to download and update the game.";
 const SESSION_COOKIE: &str = "sessionid";
 const LAUNCHER_HEADER: &str = "X-OpenShores-Launcher";
 const GAME_EXE: &str = "OpenShores.exe";
+const CLASSIC_GAME_EXE_WINDOWS: &str = "OS_Classic.exe";
+const CLASSIC_GAME_EXE_LINUX: &str = "OS_Classic";
 const CLIENT_LOG: &str = "ClientInterface.log";
 const LOG_READ_CHUNK_SIZE: u64 = 1024 * 1024;
 const PATCH_ORIGINALS_DIR: &str = ".openshores-patch-originals";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DEFAULT_SERVER_ID: &str = "openshores";
 const DEFAULT_SERVER_HOST: &str = "openshores.net";
 const OLD_DEFAULT_SERVER_HOST: &str = "play.openshores.net";
+const DEFAULT_CLASSIC_SERVER_ID: &str = "openshores-classic";
+const DEFAULT_CLASSIC_SERVER_NAME: &str = "OpenShores Classic";
+const DEFAULT_CLASSIC_GITHUB_REPO: &str = "Celarious/OpenShores-Classic";
 const WINE_NAME: &str = "wine";
 const DEFAULT_DARK_THEME: &str = "default-dark";
 const DEFAULT_LIGHT_THEME: &str = "default-light";
@@ -81,7 +90,18 @@ const ACCOUNT_REGISTRY_PATH: &str = r"Software\OpenShores\OpenShores\Account";
 #[cfg(target_os = "linux")]
 const ACCOUNT_REGISTRY_PATH: &str = r"S-1-5-21-0-0-0-1000\Software\OpenShores\OpenShores\Account";
 
+#[cfg(windows)]
+const CLASSIC_ACCOUNT_REGISTRY_PATH: &str = r"Software\OpenShores\OS Classic\Account";
+#[cfg(target_os = "linux")]
+const CLASSIC_ACCOUNT_REGISTRY_PATH: &str = r"S-1-5-21-0-0-0-1000\Software\OpenShores\OS Classic\Account";
+
 type LauncherResult<T> = Result<T, String>;
+
+#[derive(Clone)]
+struct CachedGithubResponse {
+    etag: String,
+    body: Value,
+}
 
 #[derive(Clone, Default)]
 struct AppState {
@@ -92,6 +112,7 @@ struct AppState {
     changelog: Arc<Mutex<Option<ChangelogPayload>>>,
     server_statuses: Arc<Mutex<HashMap<String, ServerStatus>>>,
     account_clients: Arc<Mutex<HashMap<String, Client>>>,
+    github_etag_cache: Arc<Mutex<HashMap<String, CachedGithubResponse>>>,
 }
 
 #[derive(Clone)]
@@ -114,6 +135,8 @@ struct LauncherConfig {
     install_path: Option<String>,
     #[serde(default)]
     servers: Option<Vec<ServerConfig>>,
+    #[serde(rename = "seededDefaultServers", default)]
+    seeded_default_servers: Vec<String>,
     #[serde(
         rename = "connectedServerId",
         default,
@@ -148,7 +171,8 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             install_path: None,
-            servers: Some(vec![default_server()]),
+            servers: None,
+            seeded_default_servers: Vec::new(),
             connected_server_id: None,
             accounts: Vec::new(),
             developer_mode: false,
@@ -169,12 +193,29 @@ fn default_post_launch_action() -> String {
     POST_LAUNCH_DO_NOTHING.to_string()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DistributionMethod {
+    #[default]
+    Server,
+    Github,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerConfig {
     id: String,
     nickname: String,
+    #[serde(default)]
     host: String,
+    #[serde(default)]
+    distribution: DistributionMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,11 +228,35 @@ struct SavedAccount {
     session: Option<String>,
 }
 
+fn default_classic_executable() -> &'static str {
+    if cfg!(target_os = "linux") {
+        CLASSIC_GAME_EXE_LINUX
+    } else {
+        CLASSIC_GAME_EXE_WINDOWS
+    }
+}
+
 fn default_server() -> ServerConfig {
     ServerConfig {
-        id: "openshores".to_string(),
+        id: DEFAULT_SERVER_ID.to_string(),
         nickname: "OpenShores".to_string(),
         host: DEFAULT_SERVER_HOST.to_string(),
+        distribution: DistributionMethod::Server,
+        github_repo: None,
+        executable: Some(GAME_EXE.to_string()),
+        install_path: None,
+    }
+}
+
+fn default_classic_server() -> ServerConfig {
+    ServerConfig {
+        id: DEFAULT_CLASSIC_SERVER_ID.to_string(),
+        nickname: DEFAULT_CLASSIC_SERVER_NAME.to_string(),
+        host: String::new(),
+        distribution: DistributionMethod::Github,
+        github_repo: Some(DEFAULT_CLASSIC_GITHUB_REPO.to_string()),
+        executable: Some(default_classic_executable().to_string()),
+        install_path: None,
     }
 }
 
@@ -223,6 +288,10 @@ struct ServerSnapshot {
     id: String,
     nickname: String,
     host: String,
+    distribution: DistributionMethod,
+    github_repo: Option<String>,
+    executable: Option<String>,
+    install_path: String,
     status: ServerStatus,
 }
 
@@ -238,6 +307,10 @@ struct LauncherSnapshot {
     designer_running: bool,
     installed_version: Option<String>,
     logged_in: bool,
+    login_required: bool,
+    active_distribution: Option<DistributionMethod>,
+    active_executable: Option<String>,
+    source_label: String,
     servers: Vec<ServerSnapshot>,
     connected_server_id: Option<String>,
     account_username: Option<String>,
@@ -531,19 +604,311 @@ fn program_files_install_path() -> PathBuf {
         .join("OpenShores")
 }
 
-
 fn path_eq(left: &Path, right: &Path) -> bool {
     left.to_string_lossy()
         .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
+fn is_windows_reserved_name(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_install_folder_name(nickname: &str, fallback_id: &str) -> String {
+    let mut cleaned = String::new();
+    let mut last_was_space = false;
+    for character in nickname.trim().chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            cleaned.push(character);
+            last_was_space = false;
+        } else if character.is_whitespace() && !last_was_space && !cleaned.is_empty() {
+            cleaned.push(' ');
+            last_was_space = true;
+        }
+    }
+    let trimmed = cleaned.trim_matches(|character: char| character == ' ' || character == '.' || character == '-');
+    let mut name: String = trimmed.chars().take(64).collect();
+    name = name.trim().to_string();
+    if name.is_empty() || is_windows_reserved_name(&name) {
+        let fallback: String = fallback_id
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            .take(48)
+            .collect();
+        if fallback.is_empty() {
+            "OpenShores-Server".to_string()
+        } else {
+            format!("OpenShores-{fallback}")
+        }
+    } else {
+        name
+    }
+}
+
+fn unique_install_path_for_server(
+    base_root: &Path,
+    nickname: &str,
+    server_id: &str,
+    used_paths: &[PathBuf],
+) -> PathBuf {
+    let base_name = if server_id == DEFAULT_SERVER_ID {
+        "OpenShores".to_string()
+    } else {
+        sanitize_install_folder_name(nickname, server_id)
+    };
+    let candidate = base_root.join(&base_name);
+    if !used_paths.iter().any(|existing| path_eq(existing, &candidate)) {
+        return candidate;
+    }
+    for suffix in 2..1000 {
+        let numbered = base_root.join(format!("{base_name} {suffix}"));
+        if !used_paths.iter().any(|existing| path_eq(existing, &numbered)) {
+            return numbered;
+        }
+    }
+    base_root.join(format!("{base_name}-{server_id}"))
+}
+
+fn seed_default_servers_in_config(config: &mut LauncherConfig, base_root: &Path) -> bool {
+    let mut changed = false;
+
+    if config.servers.is_none() {
+        config.servers = Some(vec![default_server(), default_classic_server()]);
+        for id in [DEFAULT_SERVER_ID, DEFAULT_CLASSIC_SERVER_ID] {
+            if !config.seeded_default_servers.iter().any(|seeded| seeded == id) {
+                config.seeded_default_servers.push(id.to_string());
+            }
+        }
+        changed = true;
+    } else if let Some(servers) = config.servers.as_mut() {
+        if config.seeded_default_servers.is_empty()
+            && servers.iter().any(|server| server.id == DEFAULT_SERVER_ID)
+        {
+            config.seeded_default_servers.push(DEFAULT_SERVER_ID.to_string());
+            changed = true;
+        }
+        if !config
+            .seeded_default_servers
+            .iter()
+            .any(|seeded| seeded == DEFAULT_CLASSIC_SERVER_ID)
+        {
+            let already_has_classic = servers.iter().any(|server| {
+                server.id == DEFAULT_CLASSIC_SERVER_ID
+                    || server
+                        .github_repo
+                        .as_deref()
+                        .is_some_and(|repo| repo.eq_ignore_ascii_case(DEFAULT_CLASSIC_GITHUB_REPO))
+            });
+            if !already_has_classic {
+                servers.push(default_classic_server());
+            }
+            config
+                .seeded_default_servers
+                .push(DEFAULT_CLASSIC_SERVER_ID.to_string());
+            changed = true;
+        }
+    }
+
+    let legacy_path = config.install_path.clone();
+    let mut used_paths: Vec<PathBuf> = Vec::new();
+    if let Some(servers) = config.servers.as_mut() {
+        for server in servers.iter_mut() {
+            if server.host.eq_ignore_ascii_case(OLD_DEFAULT_SERVER_HOST) {
+                server.host = DEFAULT_SERVER_HOST.to_string();
+                changed = true;
+            }
+            if server.id == DEFAULT_SERVER_ID && server.install_path.is_none() {
+                if let Some(legacy) = legacy_path.as_ref().filter(|path| !path.trim().is_empty()) {
+                    server.install_path = Some(legacy.clone());
+                    changed = true;
+                }
+            }
+            if server.id == DEFAULT_SERVER_ID && server.executable.is_none() {
+                server.executable = Some(GAME_EXE.to_string());
+                changed = true;
+            }
+            if server.id == DEFAULT_CLASSIC_SERVER_ID && server.executable.is_none() {
+                server.executable = Some(default_classic_executable().to_string());
+                changed = true;
+            }
+            let assigned = match server
+                .install_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+            {
+                Some(existing) if !used_paths.iter().any(|used| path_eq(used, &existing)) => {
+                    existing
+                }
+                _ => {
+                    let unique = unique_install_path_for_server(
+                        base_root,
+                        &server.nickname,
+                        &server.id,
+                        &used_paths,
+                    );
+                    server.install_path = Some(unique.to_string_lossy().into_owned());
+                    changed = true;
+                    unique
+                }
+            };
+            used_paths.push(assigned);
+        }
+    }
+
+    changed
+}
+
+fn active_install_path(config: &LauncherConfig) -> LauncherResult<PathBuf> {
+    if let Ok(server) = connected_server(config) {
+        if let Some(path) = server
+            .install_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    if let Some(path) = config
+        .install_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(path));
+    }
+    default_install_path()
+}
+
+fn executable_candidates_for_server(
+    server: &ServerConfig,
+    manifest: Option<&Value>,
+    is_linux: bool,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty()
+            && !candidates
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            candidates.push(trimmed.to_string());
+        }
+    };
+    let mut push_platform_variants = |name: &str| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if is_linux {
+            if let Some(stem) = trimmed.strip_suffix(".exe").or_else(|| trimmed.strip_suffix(".EXE")) {
+                push_unique(stem);
+                push_unique(trimmed);
+            } else if lower.ends_with(".exe") {
+                push_unique(&trimmed[..trimmed.len() - 4]);
+                push_unique(trimmed);
+            } else {
+                push_unique(trimmed);
+                push_unique(&format!("{trimmed}.exe"));
+            }
+        } else if lower.ends_with(".exe") {
+            push_unique(trimmed);
+        } else {
+            push_unique(&format!("{trimmed}.exe"));
+            push_unique(trimmed);
+        }
+    };
+
+    if let Some(configured) = server.executable.as_deref() {
+        push_platform_variants(configured);
+    }
+    if let Some(from_manifest) = manifest
+        .and_then(|value| value.get("executable"))
+        .and_then(Value::as_str)
+    {
+        push_platform_variants(from_manifest);
+    }
+
+    match server.distribution {
+        DistributionMethod::Server => {
+            push_unique(GAME_EXE);
+        }
+        DistributionMethod::Github => {
+            if is_linux {
+                push_unique(CLASSIC_GAME_EXE_LINUX);
+                push_unique(CLASSIC_GAME_EXE_WINDOWS);
+                push_unique("AuSceneClient");
+                push_unique("AuSceneClient.exe");
+                push_unique(GAME_EXE);
+            } else {
+                push_unique(CLASSIC_GAME_EXE_WINDOWS);
+                push_unique("AuSceneClient.exe");
+                push_unique(GAME_EXE);
+            }
+        }
+    }
+    candidates
+}
+
+fn find_installed_executable(
+    server: &ServerConfig,
+    install_path: &Path,
+    manifest: Option<&Value>,
+) -> Option<PathBuf> {
+    for candidate in executable_candidates_for_server(server, manifest, cfg!(target_os = "linux")) {
+        let path = install_path.join(&candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn source_label_for_server(server: &ServerConfig) -> String {
+    match server.distribution {
+        DistributionMethod::Server => server.host.clone(),
+        DistributionMethod::Github => server
+            .github_repo
+            .as_deref()
+            .map(|repo| format!("GitHub · {repo}"))
+            .unwrap_or_else(|| "GitHub Releases".to_string()),
+    }
+}
 
 fn load_config() -> LauncherResult<LauncherConfig> {
     let path = config_path()?;
     let mut config = read_json::<LauncherConfig>(&path).unwrap_or_default();
     let mut changed = false;
 
-    if config.install_path.is_none() {
+    if config.install_path.is_none() && config.servers.is_none() {
         if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
             for previous in [
                 roaming.join("OpenShores Launcher").join("config.json"),
@@ -576,10 +941,12 @@ fn load_config() -> LauncherResult<LauncherConfig> {
         config.install_path = Some(default_install_path()?.to_string_lossy().into_owned());
         changed = true;
     }
-    if config.servers.is_none() {
-        config.servers = Some(vec![default_server()]);
+
+    let base_root = local_app_data()?;
+    if seed_default_servers_in_config(&mut config, &base_root) {
         changed = true;
     }
+
     if !matches!(
         config.game_launch_action.as_str(),
         POST_LAUNCH_DO_NOTHING | POST_LAUNCH_MINIMIZE | POST_LAUNCH_EXIT | POST_LAUNCH_OPEN_LOGS
@@ -600,16 +967,6 @@ fn load_config() -> LauncherResult<LauncherConfig> {
         .is_some_and(|size| !(LOG_FONT_SIZE_MIN..=LOG_FONT_SIZE_MAX).contains(&size))
     {
         config.log_font_size = None;
-        changed = true;
-    }
-    for server in config.servers.iter_mut().flatten() {
-        if server.host.eq_ignore_ascii_case(OLD_DEFAULT_SERVER_HOST) {
-            server.host = DEFAULT_SERVER_HOST.to_string();
-            changed = true;
-        }
-    }
-    if config.servers.as_ref().is_none_or(|servers| servers.is_empty()) {
-        config.servers = Some(vec![default_server()]);
         changed = true;
     }
     let server_ids: Vec<String> = config
@@ -649,7 +1006,19 @@ fn load_config() -> LauncherResult<LauncherConfig> {
 
 fn save_install_path(install_path: &Path) -> LauncherResult<()> {
     let mut config = load_config()?;
-    config.install_path = Some(install_path.to_string_lossy().into_owned());
+    let path_text = install_path.to_string_lossy().into_owned();
+    if let Some(connected_id) = config.connected_server_id.clone() {
+        if let Some(servers) = config.servers.as_mut() {
+            if let Some(server) = servers.iter_mut().find(|server| server.id == connected_id) {
+                server.install_path = Some(path_text.clone());
+                if server.id == DEFAULT_SERVER_ID {
+                    config.install_path = Some(path_text);
+                }
+                return write_json(&config_path()?, &config);
+            }
+        }
+    }
+    config.install_path = Some(path_text);
     write_json(&config_path()?, &config)
 }
 
@@ -711,17 +1080,23 @@ fn get_snapshot(state: &AppState) -> LauncherResult<LauncherSnapshot> {
         write_json(&config_path()?, &config)?;
     }
     let theme_css = read_theme_css(&config.selected_theme)?;
-    let install_path = PathBuf::from(
-        config
-            .install_path
-            .clone()
-            .unwrap_or(default_install_path()?.to_string_lossy().into_owned()),
-    );
+    let active_server = connected_server(&config).ok();
+    let install_path = active_install_path(&config)?;
     let manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
-    let installed = manifest.is_some() && install_path.join(GAME_EXE).is_file();
+    let resolved_exe = active_server
+        .as_ref()
+        .and_then(|server| find_installed_executable(server, &install_path, manifest.as_ref()));
+    let installed = manifest.is_some() && resolved_exe.is_some();
+    let active_executable = resolved_exe
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .or_else(|| active_server.as_ref().and_then(|server| server.executable.clone()));
     let game_running = state.game_pid.lock().map_err(error_string)?.is_some();
     let designer_running = state.designer_pid.lock().map_err(error_string)?.is_some();
     let statuses = state.server_statuses.lock().map_err(error_string)?;
+    let default_root = default_install_path()?.to_string_lossy().into_owned();
     let servers = config
         .servers
         .clone()
@@ -732,9 +1107,15 @@ fn get_snapshot(state: &AppState) -> LauncherResult<LauncherSnapshot> {
                 .get(&server.id)
                 .cloned()
                 .unwrap_or_else(ServerStatus::unknown),
+            install_path: server
+                .install_path
+                .unwrap_or_else(|| default_root.clone()),
             id: server.id,
             nickname: server.nickname,
             host: server.host,
+            distribution: server.distribution,
+            github_repo: server.github_repo,
+            executable: server.executable,
         })
         .collect();
     let account = config.connected_server_id.as_deref().and_then(|server_id| {
@@ -745,6 +1126,14 @@ fn get_snapshot(state: &AppState) -> LauncherResult<LauncherSnapshot> {
     });
     let account_username = account.map(|account| account.username.clone());
     let logged_in = account.is_some_and(|account| account.session.is_some());
+    let login_required = active_server
+        .as_ref()
+        .is_some_and(|server| server.distribution == DistributionMethod::Server);
+    let active_distribution = active_server.as_ref().map(|server| server.distribution.clone());
+    let source_label = active_server
+        .as_ref()
+        .map(source_label_for_server)
+        .unwrap_or_else(|| "No server selected".to_string());
     let installed_version = manifest
         .as_ref()
         .filter(|_| installed)
@@ -761,6 +1150,10 @@ fn get_snapshot(state: &AppState) -> LauncherResult<LauncherSnapshot> {
         designer_running,
         installed_version,
         logged_in,
+        login_required,
+        active_distribution,
+        active_executable,
+        source_label,
         servers,
         connected_server_id: config.connected_server_id,
         account_username,
@@ -877,6 +1270,90 @@ fn normalize_server_host(value: &str) -> LauncherResult<String> {
     })
 }
 
+fn normalize_optional_server_host(value: &str) -> LauncherResult<String> {
+    if value.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        normalize_server_host(value)
+    }
+}
+
+fn is_valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 100
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn normalize_github_repo(value: &str) -> LauncherResult<String> {
+    let trimmed = value.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a GitHub repository URL (for example, https://github.com/owner/repo).".to_string());
+    }
+    let path_str = if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("github.com/") {
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let parsed = Url::parse(&candidate)
+            .map_err(|_| "Enter a valid GitHub repository URL.".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("GitHub repository URLs must use HTTP or HTTPS.".to_string());
+        }
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host != "github.com" && host != "www.github.com" {
+            return Err("Enter a github.com repository URL.".to_string());
+        }
+        parsed.path().trim_matches('/').to_string()
+    } else {
+        trimmed.trim_matches('/').to_string()
+    };
+
+    let segments: Vec<&str> = path_str
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return Err("Enter a GitHub repository URL with both owner and repository name.".to_string());
+    }
+    let owner = segments[0];
+    let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+    if !is_valid_github_segment(owner) || !is_valid_github_segment(repo) {
+        return Err("Enter a valid GitHub repository owner and name.".to_string());
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+fn normalize_optional_executable(value: Option<String>) -> LauncherResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 120
+        || trimmed.starts_with('.')
+        || trimmed.contains(['/', '\\', ':', '\0'])
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" ._-".contains(&byte))
+    {
+        return Err("Executable name must be a filename without folders or special path characters.".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn account_domain(host: &str) -> String {
     let hostname = host.split(':').next().unwrap_or(host).trim_end_matches('.');
     if hostname.parse::<std::net::IpAddr>().is_ok() || hostname.eq_ignore_ascii_case("localhost") {
@@ -889,6 +1366,9 @@ fn account_domain(host: &str) -> String {
 }
 
 fn server_api_url(host: &str, endpoint: &str) -> LauncherResult<Url> {
+    if host.trim().is_empty() {
+        return Err("This server does not have a host configured.".to_string());
+    }
     Url::parse(&format!("https://{}/api/{endpoint}", account_domain(host))).map_err(error_string)
 }
 
@@ -994,6 +1474,9 @@ fn connected_server(config: &LauncherConfig) -> LauncherResult<ServerConfig> {
 }
 
 fn fetch_server_status(client: &Client, server: &ServerConfig) -> ServerStatus {
+    if server.host.trim().is_empty() {
+        return ServerStatus::unknown();
+    }
     let Ok(url) = server_api_url(&server.host, "status") else {
         return ServerStatus::unknown();
     };
@@ -1007,22 +1490,32 @@ fn fetch_server_status(client: &Client, server: &ServerConfig) -> ServerStatus {
         .unwrap_or_else(ServerStatus::unknown)
 }
 
+fn account_registry_path_for_server(server: &ServerConfig) -> &'static str {
+    if server.id == DEFAULT_CLASSIC_SERVER_ID || server.distribution == DistributionMethod::Github {
+        CLASSIC_ACCOUNT_REGISTRY_PATH
+    } else {
+        ACCOUNT_REGISTRY_PATH
+    }
+}
+
 #[cfg(windows)]
-fn write_game_account_registry(account: Option<&SavedAccount>) -> LauncherResult<bool> {
+fn write_game_account_registry(
+    account: Option<&SavedAccount>,
+    registry_path: &str,
+) -> LauncherResult<bool> {
+    let Some(account) = account else {
+        return Ok(false);
+    };
     let current_user = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = current_user
-        .create_subkey(ACCOUNT_REGISTRY_PATH)
+        .create_subkey(registry_path)
         .map_err(error_string)?;
-    if let Some(account) = account {
-        let password = hazeron_password_value_from_hex(&account.password_sha1)?;
-        key.set_value("Name", &account.username)
-            .map_err(error_string)?;
-        key.set_value("Password", &password).map_err(error_string)?;
-        key.set_value("SavePass", &1_u32).map_err(error_string)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let password = hazeron_password_value_from_hex(&account.password_sha1)?;
+    key.set_value("Name", &account.username)
+        .map_err(error_string)?;
+    key.set_value("Password", &password).map_err(error_string)?;
+    key.set_value("SavePass", &1_u32).map_err(error_string)?;
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -1062,37 +1555,38 @@ fn write_wine_password_registry(
 }
 
 #[cfg(target_os = "linux")]
-fn write_game_account_registry(account: Option<&SavedAccount>) -> LauncherResult<bool> {
-    let key = format!("HKEY_USERS\\{}", ACCOUNT_REGISTRY_PATH);
+fn write_game_account_registry(
+    account: Option<&SavedAccount>,
+    registry_path: &str,
+) -> LauncherResult<bool> {
+    let Some(account) = account else {
+        return Ok(false);
+    };
+    let key = format!("HKEY_USERS\\{registry_path}");
     let wine = which(WINE_NAME).map_err(error_string)?;
 
-    if let Some(account) = account {
-        run_wine_registry_command(
-            &wine,
-            &[
-                "REG",
-                "ADD",
-                &key,
-                "/v",
-                "Name",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &account.username,
-                "/f",
-            ],
-        )?;
-        let password = wine_password_value_from_hex(&account.password_sha1)?;
-        write_wine_password_registry(&wine, &key, &password)?;
-        run_wine_registry_command(
-            &wine,
-            &["REG", "ADD", &key, "/v", "SavePass", "/t", "REG_DWORD", "/d", "1", "/f"],
-        )?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-
+    run_wine_registry_command(
+        &wine,
+        &[
+            "REG",
+            "ADD",
+            &key,
+            "/v",
+            "Name",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &account.username,
+            "/f",
+        ],
+    )?;
+    let password = wine_password_value_from_hex(&account.password_sha1)?;
+    write_wine_password_registry(&wine, &key, &password)?;
+    run_wine_registry_command(
+        &wine,
+        &["REG", "ADD", &key, "/v", "SavePass", "/t", "REG_DWORD", "/d", "1", "/f"],
+    )?;
+    Ok(true)
 }
 
 
@@ -1121,7 +1615,7 @@ fn verify_asset_digest(path: &Path, asset: &GithubAsset) -> LauncherResult<()> {
 
 fn verify_launcher_digest(path: &Path, asset: &GithubAsset) -> LauncherResult<()> {
     if asset.digest.is_none() {
-        return Err("The website did not provide a checksum for the launcher update.".to_string());
+        return Err("GitHub did not provide a checksum for the launcher update.".to_string());
     }
     verify_asset_digest(path, asset)
 }
@@ -1184,6 +1678,174 @@ fn fetch_chain(config: &LauncherConfig) -> LauncherResult<Site> {
     })
 }
 
+fn fetch_github_json(
+    client: &Client,
+    cache: &Arc<Mutex<HashMap<String, CachedGithubResponse>>>,
+    url: &str,
+    description: &str,
+) -> LauncherResult<Option<Value>> {
+    let cached = cache
+        .lock()
+        .map_err(error_string)?
+        .get(url)
+        .cloned();
+    let mut request = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(METADATA_REQUEST_TIMEOUT);
+    if let Some(entry) = &cached {
+        request = request.header(reqwest::header::IF_NONE_MATCH, &entry.etag);
+    }
+    let response = request
+        .send()
+        .map_err(|_| "Could not reach GitHub.".to_string())?;
+    let status = response.status().as_u16();
+    if status == 304 {
+        if let Some(entry) = cached {
+            return Ok(Some(entry.body));
+        }
+    }
+    if status == 404 {
+        return Ok(None);
+    }
+    if status == 403
+        && response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok())
+            == Some("0")
+    {
+        return Err("GitHub API rate limit reached. Try again later.".to_string());
+    }
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body: Value = checked_response(response, description)?
+        .json()
+        .map_err(|_| format!("{description} returned unreadable data."))?;
+    if let Some(etag) = etag {
+        cache
+            .lock()
+            .map_err(error_string)?
+            .insert(url.to_string(), CachedGithubResponse { etag, body: body.clone() });
+    }
+    Ok(Some(body))
+}
+
+fn fetch_latest_github_release(
+    client: &Client,
+    cache: &Arc<Mutex<HashMap<String, CachedGithubResponse>>>,
+    repo: &str,
+) -> LauncherResult<LauncherRelease> {
+    let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    if let Some(value) = fetch_github_json(client, cache, &latest_url, "GitHub release check")? {
+        let release: LauncherRelease = serde_json::from_value(value)
+            .map_err(|_| "The GitHub release metadata could not be read.".to_string())?;
+        return Ok(release);
+    }
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let Some(value) = fetch_github_json(client, cache, &list_url, "GitHub release check")? else {
+        return Err(format!("No releases are published for {repo} yet."));
+    };
+    let releases: Vec<LauncherRelease> = serde_json::from_value(value)
+        .map_err(|_| "The GitHub releases list could not be read.".to_string())?;
+    releases
+        .iter()
+        .find(|release| !release.draft && !release.prerelease)
+        .or_else(|| releases.iter().find(|release| !release.draft))
+        .cloned()
+        .ok_or_else(|| format!("No releases are published for {repo} yet."))
+}
+
+fn is_archive_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip") || lower.ends_with(".7z")
+}
+
+fn score_github_client_asset(name: &str, is_linux: bool) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    let mentions_linux = lower.contains("linux") || lower.contains("ubuntu") || lower.contains("debian");
+    let mentions_windows = lower.contains("win") || lower.contains("msvc");
+    let mentions_macos = lower.contains("mac") || lower.contains("darwin") || lower.contains("osx");
+    let mut score = 0;
+    if lower.ends_with(".zip") {
+        score += 5;
+    }
+    if is_linux {
+        if mentions_linux && !mentions_windows {
+            score += 100;
+        } else if mentions_macos {
+            score -= 50;
+        } else if !mentions_windows {
+            score += 20;
+        }
+    } else {
+        if mentions_windows && !mentions_linux {
+            score += 100;
+        } else if mentions_linux || mentions_macos {
+            score -= 50;
+        } else {
+            score += 20;
+        }
+    }
+    score
+}
+
+fn select_github_client_asset<'a>(
+    release: &'a LauncherRelease,
+    is_linux: bool,
+) -> LauncherResult<&'a GithubAsset> {
+    release
+        .assets
+        .iter()
+        .filter(|asset| is_archive_asset_name(&asset.name))
+        .max_by_key(|asset| score_github_client_asset(&asset.name, is_linux))
+        .ok_or_else(|| {
+            format!(
+                "Release {} does not contain a .zip or .7z client archive.",
+                release.tag_name
+            )
+        })
+}
+
+fn parse_release_semver(tag: &str) -> Option<semver::Version> {
+    semver::Version::parse(tag.trim().trim_start_matches(['v', 'V'])).ok()
+}
+
+fn release_is_newer(
+    offered_tag: &str,
+    offered_digest: Option<&str>,
+    installed_tag: Option<&str>,
+    installed_digest: Option<&str>,
+) -> bool {
+    let Some(installed) = installed_tag.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let offered = offered_tag.trim();
+    match (parse_release_semver(offered), parse_release_semver(installed)) {
+        (Some(offered_ver), Some(installed_ver)) => {
+            if offered_ver > installed_ver {
+                return true;
+            }
+            if offered_ver < installed_ver {
+                return false;
+            }
+        }
+        _ => {
+            if !offered.eq_ignore_ascii_case(installed) {
+                return true;
+            }
+        }
+    }
+    match (offered_digest, installed_digest) {
+        (Some(new_digest), Some(old_digest)) => !new_digest.eq_ignore_ascii_case(old_digest),
+        _ => false,
+    }
+}
+
 fn downloads_path() -> LauncherResult<PathBuf> {
     Ok(launcher_temp_path()?.join("downloads"))
 }
@@ -1201,80 +1863,204 @@ fn install_game_sync(
 ) -> LauncherResult<LauncherSnapshot> {
     let _guard = begin_operation(state)?;
     if any_game_process_running(state)? {
-        return Err("Close OpenShores before updating it.".to_string());
+        return Err("Close the game before updating it.".to_string());
     }
     let config = load_config()?;
-    emit_progress(
-        app,
-        "Checking the game version",
-        1.0,
-        "Asking the website for the patch list...",
-    );
-    let access = fetch_chain(&config)?;
+    let server = connected_server(&config)?;
     let report = |phase: &str, percent: f64, detail: String| emit_progress(app, phase, percent, detail);
-    install::install(&report, &access, &ensure_hpatchz, &downloads_path()?, install_path.clone())?;
+
+    match server.distribution {
+        DistributionMethod::Server => {
+            emit_progress(
+                app,
+                "Checking the game version",
+                1.0,
+                "Asking the website for the patch list...",
+            );
+            let access = fetch_chain(&config)?;
+            install::install(
+                &report,
+                &access,
+                &ensure_hpatchz,
+                &downloads_path()?,
+                install_path.clone(),
+            )?;
+        }
+        DistributionMethod::Github => {
+            let repo = server
+                .github_repo
+                .as_deref()
+                .ok_or_else(|| "This server does not have a GitHub repository URL configured.".to_string())?;
+            emit_progress(
+                app,
+                "Checking GitHub release",
+                1.0,
+                format!("Fetching latest release from {repo}..."),
+            );
+            let client = http_client()?;
+            let release = fetch_latest_github_release(&client, &state.github_etag_cache, repo)?;
+            let asset = select_github_client_asset(&release, cfg!(target_os = "linux"))?;
+            let title = release
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&release.tag_name)
+                .to_string();
+            let old_manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
+            let spec = install::GithubInstallSpec {
+                repo: repo.to_string(),
+                tag: release.tag_name.clone(),
+                title,
+                asset_name: asset.name.clone(),
+                download_url: asset.browser_download_url.clone(),
+                asset_size: asset.size,
+                asset_digest: asset.digest.clone(),
+                executable_candidates: executable_candidates_for_server(
+                    &server,
+                    old_manifest.as_ref(),
+                    cfg!(target_os = "linux"),
+                ),
+            };
+            install::install_github_release(
+                &report,
+                &client,
+                &spec,
+                &downloads_path()?,
+                install_path.clone(),
+            )?;
+        }
+    }
+
     save_install_path(&install_path)?;
     get_snapshot(state)
 }
 
-fn check_game_update_sync() -> LauncherResult<UpdaterStatusPayload> {
+fn check_game_update_sync(state: &AppState) -> LauncherResult<UpdaterStatusPayload> {
     let config = load_config()?;
-    let install_path = PathBuf::from(config.install_path.clone().unwrap());
-    if !install_path.join(GAME_EXE).is_file() {
-        return Ok(updater_status("current", "Install OpenShores before checking for game updates."));
-    }
-    let access = match fetch_chain(&config) {
-        Ok(access) => access,
-        Err(error) if error == LOGIN_NEEDED || error == LOGIN_EXPIRED => {
-            return Ok(updater_status("login", error));
-        }
-        Err(error) => return Err(error),
+    let server = match connected_server(&config) {
+        Ok(server) => server,
+        Err(_) => return Ok(updater_status("current", "Select a server to check for game updates.")),
     };
-    let chain = &access.chain;
-    let chain::Installed::Version(installed) = chain.identify(&install_path)? else {
+    let install_path = active_install_path(&config)?;
+    let manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
+    if find_installed_executable(&server, &install_path, manifest.as_ref()).is_none() {
         return Ok(updater_status(
             "current",
-            "The game folder does not hold a known version of OpenShores.",
+            format!("Install {} before checking for game updates.", server.nickname),
         ));
-    };
-    let Some(patches) = chain.route(&installed) else {
-        return Ok(updater_status(
-            "current",
-            format!("No patches lead from version {installed} to version {}.", chain.latest),
-        ));
-    };
-    if patches.is_empty() {
-        return Ok(updater_status("current", format!("OpenShores {installed} is up to date.")));
     }
-    let notes = patches
-        .iter()
-        .rev()
-        .filter_map(|patch| chain.version(&patch.to))
-        .map(|version| {
-            let title = if version.title.is_empty() { &version.id } else { &version.title };
-            if version.notes.trim().is_empty() {
-                format!("## {title}")
-            } else {
-                format!("## {title}\n\n{}", version.notes.trim())
+
+    match server.distribution {
+        DistributionMethod::Server => {
+            let access = match fetch_chain(&config) {
+                Ok(access) => access,
+                Err(error) if error == LOGIN_NEEDED || error == LOGIN_EXPIRED => {
+                    return Ok(updater_status("login", error));
+                }
+                Err(error) => return Err(error),
+            };
+            let chain = &access.chain;
+            let chain::Installed::Version(installed) = chain.identify(&install_path)? else {
+                return Ok(updater_status(
+                    "current",
+                    format!("The game folder does not hold a known version of {}.", server.nickname),
+                ));
+            };
+            let Some(patches) = chain.route(&installed) else {
+                return Ok(updater_status(
+                    "current",
+                    format!("No patches lead from version {installed} to version {}.", chain.latest),
+                ));
+            };
+            if patches.is_empty() {
+                return Ok(updater_status(
+                    "current",
+                    format!("{} {installed} is up to date.", server.nickname),
+                ));
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
-    let mut status = updater_status(
-        "available",
-        format!("OpenShores {} is available (installed: {installed}).", chain.latest),
-    );
-    status.changelog_title = Some(format!("OpenShores {}", chain.latest));
-    status.changelog = Some(notes);
-    Ok(status)
+            let notes = patches
+                .iter()
+                .rev()
+                .filter_map(|patch| chain.version(&patch.to))
+                .map(|version| {
+                    let title = if version.title.is_empty() { &version.id } else { &version.title };
+                    if version.notes.trim().is_empty() {
+                        format!("## {title}")
+                    } else {
+                        format!("## {title}\n\n{}", version.notes.trim())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n");
+            let mut status = updater_status(
+                "available",
+                format!("{} {} is available (installed: {installed}).", server.nickname, chain.latest),
+            );
+            status.changelog_title = Some(format!("{} {}", server.nickname, chain.latest));
+            status.changelog = Some(notes);
+            Ok(status)
+        }
+        DistributionMethod::Github => {
+            let repo = server
+                .github_repo
+                .as_deref()
+                .ok_or_else(|| "This server does not have a GitHub repository URL configured.".to_string())?;
+            let client = http_client()?;
+            let release = fetch_latest_github_release(&client, &state.github_etag_cache, repo)?;
+            let asset = select_github_client_asset(&release, cfg!(target_os = "linux"))?;
+            let installed_version = manifest
+                .as_ref()
+                .and_then(|value| value.get("version"))
+                .and_then(Value::as_str);
+            let installed_digest = manifest
+                .as_ref()
+                .and_then(|value| value.get("assetDigest"))
+                .and_then(Value::as_str);
+            if !release_is_newer(
+                &release.tag_name,
+                asset.digest.as_deref(),
+                installed_version,
+                installed_digest,
+            ) {
+                let shown = installed_version.unwrap_or(&release.tag_name);
+                return Ok(updater_status(
+                    "current",
+                    format!("{} {shown} is up to date.", server.nickname),
+                ));
+            }
+            let message = match installed_version {
+                Some(installed) => format!(
+                    "{} {} is available (installed: {installed}).",
+                    server.nickname, release.tag_name
+                ),
+                None => format!("{} {} is available.", server.nickname, release.tag_name),
+            };
+            let mut status = updater_status("available", message);
+            if let Some(notes) = release
+                .body
+                .as_deref()
+                .map(str::trim)
+                .filter(|notes| !notes.is_empty())
+            {
+                status.changelog_title = Some(format!("{} {}", server.nickname, release.tag_name));
+                status.changelog = Some(notes.to_string());
+                status.release_url = Some(release.html_url.clone());
+            }
+            Ok(status)
+        }
+    }
 }
 
 fn uninstall_game_sync(app: &AppHandle, state: &AppState) -> LauncherResult<LauncherSnapshot> {
     if any_game_process_running(state)? {
-        return Err("Close OpenShores before uninstalling it.".to_string());
+        return Err("Close the game before uninstalling it.".to_string());
     }
     let config = load_config()?;
-    let install_path = PathBuf::from(config.install_path.unwrap());
+    let server_name = connected_server(&config)
+        .map(|server| server.nickname)
+        .unwrap_or_else(|_| "OpenShores".to_string());
+    let install_path = active_install_path(&config)?;
     let manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
     if !is_managed_manifest(manifest.as_ref()) {
         return Err(
@@ -1284,7 +2070,7 @@ fn uninstall_game_sync(app: &AppHandle, state: &AppState) -> LauncherResult<Laun
     }
     let confirmed = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title("Uninstall OpenShores")
+        .set_title(format!("Uninstall {server_name}"))
         .set_description(format!(
             "Remove all launcher-managed game files in {}?",
             install_path.display()
@@ -1297,14 +2083,14 @@ fn uninstall_game_sync(app: &AppHandle, state: &AppState) -> LauncherResult<Laun
     let _guard = begin_operation(state)?;
     emit_progress(
         app,
-        "Uninstalling OpenShores",
+        &format!("Uninstalling {server_name}"),
         25.0,
         "Removing launcher-managed game files...",
     );
     fs::remove_dir_all(&install_path).map_err(error_string)?;
     emit_progress(
         app,
-        "OpenShores uninstalled",
+        &format!("{server_name} uninstalled"),
         100.0,
         "Launcher settings were preserved.",
     );
@@ -1325,12 +2111,12 @@ fn launch_game_sync(
     designer_mode: Option<&str>,
 ) -> LauncherResult<LauncherSnapshot> {
     let config = load_config()?;
-    let install_path = PathBuf::from(config.install_path.clone().unwrap());
-    let executable = install_path.join(GAME_EXE);
+    let server = connected_server(&config)?;
+    let install_path = active_install_path(&config)?;
+    let manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
+    let executable = find_installed_executable(&server, &install_path, manifest.as_ref())
+        .ok_or_else(|| format!("{} is not installed.", server.nickname))?;
 
-    if !executable.is_file() {
-        return Err("OpenShores is not installed.".to_string());
-    }
     let process_name = if designer_mode.is_some() {
         "designer"
     } else {
@@ -1347,10 +2133,26 @@ fn launch_game_sync(
             return get_snapshot(state);
         }
 
-        // SoH exe needs to be run through Wine on Linux
-        let mut command = if cfg!(target_os = "linux") {
-            let wine = which(WINE_NAME).map_err(error_string)?;
+        let needs_wine = cfg!(target_os = "linux")
+            && executable
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
 
+        #[cfg(target_os = "linux")]
+        if !needs_wine {
+            if let Ok(metadata) = fs::metadata(&executable) {
+                let mut permissions = metadata.permissions();
+                if permissions.mode() & 0o111 == 0 {
+                    permissions.set_mode(permissions.mode() | 0o755);
+                    let _ = fs::set_permissions(&executable, permissions);
+                }
+            }
+        }
+
+        // Windows .exe clients run through Wine on Linux; native Linux binaries launch directly.
+        let mut command = if needs_wine {
+            let wine = which(WINE_NAME).map_err(error_string)?;
             let mut wine_command = Command::new(&wine);
             wine_command.arg(&executable);
             wine_command
@@ -1364,13 +2166,15 @@ fn launch_game_sync(
             for argument in main_game_launch_arguments(config.developer_mode) {
                 command.arg(argument);
             }
-            if let Some(server_id) = config.connected_server_id.as_deref() {
-                let server = server_by_id(&config, server_id)?;
-                let active_account = config
-                    .accounts
-                    .iter()
-                    .find(|account| account.server_id == server.id);
-                write_game_account_registry(active_account)?;
+            let active_account = config
+                .accounts
+                .iter()
+                .find(|account| account.server_id == server.id);
+            if active_account.is_some() && (!cfg!(target_os = "linux") || needs_wine) {
+                write_game_account_registry(
+                    active_account,
+                    account_registry_path_for_server(&server),
+                )?;
             }
         }
         let mut child = command
@@ -1422,7 +2226,12 @@ fn download_launcher_update(
 ) -> LauncherResult<PathBuf> {
     let temp = launcher_temp_path()?;
     fs::create_dir_all(&temp).map_err(error_string)?;
-    let destination = temp.join(format!("OpenShores-Launcher-{version}.download.exe"));
+    let suffix = if cfg!(target_os = "linux") {
+        "AppImage"
+    } else {
+        "exe"
+    };
+    let destination = temp.join(format!("OpenShores-Launcher-{version}.download.{suffix}"));
     emit_updater(app, "downloading", format!("Downloading launcher {version}"), Some(0));
     let result = (|| {
         let mut response = checked_response(
@@ -1461,94 +2270,10 @@ fn download_launcher_update(
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct LauncherOffer {
-    version: String,
-    size: u64,
-    sha256: String,
-    url: String,
-    #[serde(default)]
-    notes: String,
-}
-
-impl LauncherOffer {
-    fn usable(&self) -> bool {
-        !self.version.is_empty()
-            && self.version.len() <= 32
-            && self.version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
-            && self.sha256.len() == 64
-            && self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && self.url.starts_with("/api/")
-            && !self.url.contains("..")
-            && !self.url.contains(['\\', '#'])
-    }
-
-    fn newer_than(&self, current: &str) -> bool {
-        match (semver::Version::parse(&self.version), semver::Version::parse(current)) {
-            (Ok(offered), Ok(running)) => offered > running,
-            _ => !self.version.eq_ignore_ascii_case(current),
-        }
-    }
-}
-
-fn check_updates_sync(
-    app: &AppHandle,
-    state: &AppState,
-    manual: bool,
-) -> LauncherResult<UpdaterStatusPayload> {
-    if cfg!(target_os = "linux") {
-        return check_appimage_update_sync(app, state, manual);
-    }
-    let config = load_config()?;
-    let server = connected_server(&config)?;
-    let client = http_client()?;
-    let response = client
-        .get(server_api_url(&server.host, "launcher")?)
-        .timeout(METADATA_REQUEST_TIMEOUT)
-        .send()
-        .map_err(|_| "Could not reach the website.".to_string())?;
-    if response.status().as_u16() == 404 {
-        *state.pending_update.lock().map_err(error_string)? = None;
-        return Ok(updater_status("current", "The website offers no launcher update."));
-    }
-    let offer: LauncherOffer = checked_response(response, "Launcher update check")?
-        .json()
-        .map_err(|_| "The website's launcher information could not be read.".to_string())?;
-    if !offer.usable() {
-        return Err("The website's launcher information could not be read.".to_string());
-    }
-    let current_version = env!("OPENSHORES_LAUNCHER_VERSION");
-    if !offer.newer_than(current_version) {
-        *state.pending_update.lock().map_err(error_string)? = None;
-        return Ok(updater_status("current", "Launcher is up to date."));
-    }
-    let site = format!("https://{}", account_domain(&server.host));
-    *state.pending_update.lock().map_err(error_string)? = Some(PendingUpdate {
-        asset: GithubAsset {
-            name: LAUNCHER_FILE.to_string(),
-            browser_download_url: format!("{site}{}", offer.url),
-            digest: Some(format!("sha256:{}", offer.sha256)),
-            size: offer.size,
-        },
-        version: offer.version.clone(),
-    });
-    let mut status = updater_status("available", format!("Launcher {} is available.", offer.version));
-    if !offer.notes.trim().is_empty() {
-        status.changelog_title = Some(format!("Launcher {}", offer.version));
-        status.changelog = Some(offer.notes.trim().to_string());
-        status.release_url = Some(format!("{site}/download"));
-    }
-    if !manual {
-        let _ = app.emit("updater-status", status.clone());
-    }
-    Ok(status)
-}
-
-const LAUNCHER_RELEASES_API: &str = "https://api.github.com/repos/Norway174/OpenShores-Launcher/releases?per_page=30";
-const LAUNCHER_APPIMAGE: &str = "OpenShores-Launcher-amd64.AppImage";
-
-#[derive(Clone, Debug, Deserialize)]
 struct LauncherRelease {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
     html_url: String,
     #[serde(default)]
     body: Option<String>,
@@ -1560,40 +2285,57 @@ struct LauncherRelease {
     assets: Vec<GithubAsset>,
 }
 
-fn check_appimage_update_sync(
+fn select_newest_launcher_release<'a>(
+    releases: &'a [LauncherRelease],
+    expected_asset: &str,
+) -> Option<(semver::Version, &'a LauncherRelease, &'a GithubAsset)> {
+    releases
+        .iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| {
+            let version = parse_release_semver(&release.tag_name)?;
+            let asset = release
+                .assets
+                .iter()
+                .find(|asset| asset.name.eq_ignore_ascii_case(expected_asset))?;
+            Some((version, release, asset))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+}
+
+fn check_updates_sync(
     app: &AppHandle,
     state: &AppState,
     manual: bool,
 ) -> LauncherResult<UpdaterStatusPayload> {
-    if env::var_os("APPIMAGE").is_none() {
+    if cfg!(target_os = "linux") && env::var_os("APPIMAGE").is_none() {
         *state.pending_update.lock().map_err(error_string)? = None;
-        return Ok(updater_status("current", "This launcher is updated by the package manager that installed it."));
+        return Ok(updater_status(
+            "current",
+            "This launcher is updated by the package manager that installed it.",
+        ));
     }
+    let expected_asset = if cfg!(target_os = "linux") {
+        LAUNCHER_APPIMAGE
+    } else {
+        LAUNCHER_FILE
+    };
     let client = http_client()?;
-    let response = client
-        .get(LAUNCHER_RELEASES_API)
-        .timeout(METADATA_REQUEST_TIMEOUT)
-        .send()
-        .map_err(|_| "Could not reach GitHub.".to_string())?;
-    if response.status().as_u16() == 404 {
+    let Some(value) = fetch_github_json(
+        &client,
+        &state.github_etag_cache,
+        LAUNCHER_RELEASES_API,
+        "Launcher update check",
+    )? else {
         *state.pending_update.lock().map_err(error_string)? = None;
         return Ok(updater_status("current", "No launcher releases are published."));
-    }
-    let releases: Vec<LauncherRelease> = checked_response(response, "Launcher update check")?
-        .json()
+    };
+    let releases: Vec<LauncherRelease> = serde_json::from_value(value)
         .map_err(|_| "The launcher's releases could not be read.".to_string())?;
     let current_version = env!("OPENSHORES_LAUNCHER_VERSION");
-    let newest = releases
-        .iter()
-        .filter(|release| !release.draft && !release.prerelease)
-        .filter_map(|release| {
-            let version = semver::Version::parse(release.tag_name.trim().trim_start_matches(['v', 'V'])).ok()?;
-            let asset = release.assets.iter().find(|asset| asset.name.eq_ignore_ascii_case(LAUNCHER_APPIMAGE))?;
-            Some((version, release, asset))
-        })
-        .max_by(|left, right| left.0.cmp(&right.0));
-    let newer = match (&newest, semver::Version::parse(current_version)) {
-        (Some((offered, _, _)), Ok(running)) => *offered > running,
+    let newest = select_newest_launcher_release(&releases, expected_asset);
+    let newer = match (&newest, parse_release_semver(current_version)) {
+        (Some((offered, _, _)), Some(running)) => *offered > running,
         _ => false,
     };
     let Some((version, release, asset)) = newest.filter(|_| newer) else {
@@ -1606,7 +2348,12 @@ fn check_appimage_update_sync(
         version: version.clone(),
     });
     let mut status = updater_status("available", format!("Launcher {version} is available."));
-    if let Some(notes) = release.body.as_deref().map(str::trim).filter(|notes| !notes.is_empty()) {
+    if let Some(notes) = release
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|notes| !notes.is_empty())
+    {
         status.changelog_title = Some(format!("Launcher {version}"));
         status.changelog = Some(notes.to_string());
         status.release_url = Some(release.html_url.clone());
@@ -1809,9 +2556,12 @@ fn move_installation_sync(
     let total_bytes = directory_file_bytes(&source)?;
     let mut copied_bytes = 0u64;
     copy_installation_tree(app, &source, &destination, total_bytes, &mut copied_bytes)?;
-    if !destination.join(GAME_EXE).is_file()
-        || !is_managed_manifest(read_json::<Value>(&destination.join(MANIFEST_FILE)).as_ref())
-    {
+    let config = load_config()?;
+    let copied_manifest = read_json::<Value>(&destination.join(MANIFEST_FILE));
+    let copied_exe_ok = connected_server(&config)
+        .ok()
+        .is_some_and(|server| find_installed_executable(&server, &destination, copied_manifest.as_ref()).is_some());
+    if !copied_exe_ok || !is_managed_manifest(copied_manifest.as_ref()) {
         return Err(
             "The copied installation could not be verified; the original was preserved."
                 .to_string(),
@@ -1896,12 +2646,7 @@ fn collect_log_files(root: &Path, directory: &Path, files: &mut Vec<String>) -> 
 }
 
 fn discover_log_files(config: &LauncherConfig) -> LauncherResult<Vec<String>> {
-    let root = PathBuf::from(
-        config
-            .install_path
-            .clone()
-            .unwrap_or(default_install_path()?.to_string_lossy().into_owned()),
-    );
+    let root = active_install_path(config)?;
     if !root.is_dir() {
         return Ok(Vec::new());
     }
@@ -1935,12 +2680,7 @@ fn selected_log_file(config: &LauncherConfig, files: &[String]) -> Option<String
 }
 
 fn resolve_log_path(config: &LauncherConfig) -> LauncherResult<Option<PathBuf>> {
-    let root = PathBuf::from(
-        config
-            .install_path
-            .clone()
-            .unwrap_or(default_install_path()?.to_string_lossy().into_owned()),
-    );
+    let root = active_install_path(config)?;
     if let Some(relative) = config
         .selected_log_file
         .as_deref()
@@ -2073,14 +2813,21 @@ async fn choose_folder(
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let config = load_config()?;
-        let current = PathBuf::from(config.install_path.unwrap());
-        let installed = current.join(GAME_EXE).is_file()
-            && is_managed_manifest(read_json::<Value>(&current.join(MANIFEST_FILE)).as_ref());
+        let active_server = connected_server(&config).ok();
+        let server_name = active_server
+            .as_ref()
+            .map(|server| server.nickname.clone())
+            .unwrap_or_else(|| "OpenShores".to_string());
+        let current = active_install_path(&config)?;
+        let manifest = read_json::<Value>(&current.join(MANIFEST_FILE));
+        let installed = active_server.as_ref().is_some_and(|server| {
+            find_installed_executable(server, &current, manifest.as_ref()).is_some()
+        }) && is_managed_manifest(manifest.as_ref());
         let selected = rfd::FileDialog::new()
             .set_title(if installed {
-                "Move OpenShores installation"
+                format!("Move {server_name} installation")
             } else {
-                "Choose OpenShores install folder"
+                format!("Choose {server_name} install folder")
             })
             .set_directory(current.parent().unwrap_or(&current))
             .pick_folder();
@@ -2106,7 +2853,7 @@ async fn install_game(
     state: State<'_, AppState>,
 ) -> LauncherResult<LauncherSnapshot> {
     let backend = state.inner().clone();
-    let install_path = PathBuf::from(load_config()?.install_path.unwrap());
+    let install_path = active_install_path(&load_config()?)?;
     tauri::async_runtime::spawn_blocking(move || install_game_sync(&app, &backend, install_path))
         .await
         .map_err(error_string)?
@@ -2429,22 +3176,56 @@ async fn uninstall_game(
 fn add_server(
     nickname: String,
     host: String,
+    distribution: Option<DistributionMethod>,
+    github_repo: Option<String>,
+    executable: Option<String>,
     state: State<'_, AppState>,
 ) -> LauncherResult<LauncherSnapshot> {
-    let host = normalize_server_host(&host)?;
-    let mut config = load_config()?;
-    let servers = config.servers.get_or_insert_with(Vec::new);
-    if servers
-        .iter()
-        .any(|server| server.host.eq_ignore_ascii_case(&host))
-    {
-        return Err("That server is already in your list.".to_string());
-    }
+    let distribution = distribution.unwrap_or(DistributionMethod::Server);
+    let (host, github_repo) = match distribution {
+        DistributionMethod::Server => (normalize_server_host(&host)?, None),
+        DistributionMethod::Github => (
+            normalize_optional_server_host(&host)?,
+            Some(normalize_github_repo(github_repo.as_deref().unwrap_or(""))?),
+        ),
+    };
+    let executable = normalize_optional_executable(executable)?;
     let nickname = if nickname.trim().is_empty() {
-        host.clone()
+        if !host.is_empty() {
+            host.clone()
+        } else {
+            github_repo
+                .as_deref()
+                .and_then(|repo| repo.split('/').nth(1))
+                .unwrap_or("GitHub Server")
+                .to_string()
+        }
     } else {
         nickname.trim().to_string()
     };
+    let mut config = load_config()?;
+    let base_root = local_app_data()?;
+    let servers = config.servers.get_or_insert_with(Vec::new);
+
+    let duplicate = match distribution {
+        DistributionMethod::Server => servers.iter().any(|server| {
+            server.distribution == DistributionMethod::Server
+                && server.host.eq_ignore_ascii_case(&host)
+        }),
+        DistributionMethod::Github => servers.iter().any(|server| {
+            server.distribution == DistributionMethod::Github
+                && server
+                    .github_repo
+                    .as_deref()
+                    .zip(github_repo.as_deref())
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+                && server.host.eq_ignore_ascii_case(&host)
+                && (!host.is_empty() || server.nickname.eq_ignore_ascii_case(&nickname))
+        }),
+    };
+    if duplicate {
+        return Err("That server is already in your list.".to_string());
+    }
     let id = format!(
         "server-{}",
         SystemTime::now()
@@ -2452,7 +3233,22 @@ fn add_server(
             .map_err(error_string)?
             .as_nanos()
     );
-    servers.push(ServerConfig { id, nickname, host });
+    let used_paths: Vec<PathBuf> = servers
+        .iter()
+        .filter_map(|server| server.install_path.as_deref().map(PathBuf::from))
+        .collect();
+    let install_path = unique_install_path_for_server(&base_root, &nickname, &id, &used_paths)
+        .to_string_lossy()
+        .into_owned();
+    servers.push(ServerConfig {
+        id,
+        nickname,
+        host,
+        distribution,
+        github_repo,
+        executable,
+        install_path: Some(install_path),
+    });
     write_json(&config_path()?, &config)?;
     get_snapshot(state.inner())
 }
@@ -2462,28 +3258,73 @@ fn edit_server(
     server_id: String,
     nickname: String,
     host: String,
+    distribution: Option<DistributionMethod>,
+    github_repo: Option<String>,
+    executable: Option<String>,
     state: State<'_, AppState>,
 ) -> LauncherResult<LauncherSnapshot> {
-    let host = normalize_server_host(&host)?;
     let mut config = load_config()?;
     let servers = config.servers.get_or_insert_with(Vec::new);
-    if servers
+    let current_distribution = servers
         .iter()
-        .any(|server| server.id != server_id && server.host.eq_ignore_ascii_case(&host))
-    {
+        .find(|server| server.id == server_id)
+        .map(|server| server.distribution.clone())
+        .ok_or_else(|| "That server no longer exists.".to_string())?;
+    let distribution = distribution.unwrap_or(current_distribution);
+    let (host, github_repo) = match distribution {
+        DistributionMethod::Server => (normalize_server_host(&host)?, None),
+        DistributionMethod::Github => (
+            normalize_optional_server_host(&host)?,
+            Some(normalize_github_repo(github_repo.as_deref().unwrap_or(""))?),
+        ),
+    };
+    let executable = normalize_optional_executable(executable)?;
+    let resolved_nickname = if nickname.trim().is_empty() {
+        if !host.is_empty() {
+            host.clone()
+        } else {
+            github_repo
+                .as_deref()
+                .and_then(|repo| repo.split('/').nth(1))
+                .unwrap_or("GitHub Server")
+                .to_string()
+        }
+    } else {
+        nickname.trim().to_string()
+    };
+
+    let duplicate = match distribution {
+        DistributionMethod::Server => servers.iter().any(|server| {
+            server.id != server_id
+                && server.distribution == DistributionMethod::Server
+                && server.host.eq_ignore_ascii_case(&host)
+        }),
+        DistributionMethod::Github => servers.iter().any(|server| {
+            server.id != server_id
+                && server.distribution == DistributionMethod::Github
+                && server
+                    .github_repo
+                    .as_deref()
+                    .zip(github_repo.as_deref())
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+                && server.host.eq_ignore_ascii_case(&host)
+                && (!host.is_empty() || server.nickname.eq_ignore_ascii_case(&resolved_nickname))
+        }),
+    };
+    if duplicate {
         return Err("That server is already in your list.".to_string());
     }
+
     let server = servers
         .iter_mut()
         .find(|server| server.id == server_id)
         .ok_or_else(|| "That server no longer exists.".to_string())?;
-    let host_changed = !server.host.eq_ignore_ascii_case(&host);
-    server.nickname = if nickname.trim().is_empty() {
-        host.clone()
-    } else {
-        nickname.trim().to_string()
-    };
+    let host_changed = !server.host.eq_ignore_ascii_case(&host) || server.distribution != distribution;
+    server.nickname = resolved_nickname;
     server.host = host;
+    server.distribution = distribution;
+    server.github_repo = github_repo;
+    server.executable = executable;
     if host_changed {
         config
             .accounts
@@ -2538,40 +3379,17 @@ fn remove_server(
 #[tauri::command]
 async fn connect_server(
     server_id: Option<String>,
-    force: bool,
+    _force: bool,
     state: State<'_, AppState>,
 ) -> LauncherResult<LauncherSnapshot> {
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if any_game_process_running(&backend)? {
+            return Err("Close the running game before switching servers.".to_string());
+        }
         let mut config = load_config()?;
         if let Some(id) = server_id.as_deref() {
-            let server = server_by_id(&config, id)?;
-            if force {
-                if !config.developer_mode {
-                    return Err("Developer mode must be enabled to force a connection.".to_string());
-                }
-            } else {
-                let client = Client::builder()
-                    .user_agent(format!(
-                        "OpenShores-Launcher/{}",
-                        env!("OPENSHORES_LAUNCHER_VERSION")
-                    ))
-                    .timeout(Duration::from_secs(5))
-                    .build()
-                    .map_err(error_string)?;
-                let status = fetch_server_status(&client, &server);
-                backend
-                    .server_statuses
-                    .lock()
-                    .map_err(error_string)?
-                    .insert(server.id, status.clone());
-                if !status.online() {
-                    return Err(
-                        "This server is unavailable or offline. Refresh its status and try again."
-                            .to_string(),
-                    );
-                }
-            }
+            server_by_id(&config, id)?;
         }
         config.connected_server_id = server_id;
         write_json(&config_path()?, &config)?;
@@ -2670,6 +3488,9 @@ fn authenticate_account(
 ) -> LauncherResult<LauncherSnapshot> {
     let mut config = load_config()?;
     let server = connected_server(&config)?;
+    if server.host.trim().is_empty() {
+        return Err("This server does not have an account host configured.".to_string());
+    }
     if endpoint == "register" {
         return Err(format!(
             "Create your account on {} first, then log in here.",
@@ -2871,7 +3692,7 @@ fn exit_launcher(app: AppHandle) {
 
 #[tauri::command]
 fn open_folder() -> LauncherResult<()> {
-    let path = PathBuf::from(load_config()?.install_path.unwrap());
+    let path = active_install_path(&load_config()?)?;
     open::that(path).map_err(error_string)
 }
 
@@ -2888,12 +3709,24 @@ struct NewsItem {
 fn fetch_news() -> Vec<NewsItem> {
     let Ok(config) = load_config() else { return Vec::new() };
     let Ok(server) = connected_server(&config) else { return Vec::new() };
+    if server.host.trim().is_empty() {
+        return Vec::new();
+    }
     let Ok(url) = server_api_url(&server.host, "news") else { return Vec::new() };
-    let Ok(client) = http_client() else { return Vec::new() };
+    let Ok(client) = Client::builder()
+        .user_agent(format!(
+            "OpenShores-Launcher/{}",
+            env!("OPENSHORES_LAUNCHER_VERSION")
+        ))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return Vec::new();
+    };
     let site = format!("https://{}", account_domain(&server.host));
     client
         .get(url)
-        .timeout(METADATA_REQUEST_TIMEOUT)
         .send()
         .ok()
         .filter(|response| response.status().is_success())
@@ -2919,6 +3752,46 @@ fn news_path_ok(path: &str) -> bool {
     })
 }
 
+fn allowed_external_url_prefixes(config: Option<&LauncherConfig>) -> Vec<String> {
+    let mut allowed = vec![
+        "https://openshores.net/".to_string(),
+        format!("https://github.com/{LAUNCHER_GITHUB_REPO}"),
+        format!("https://github.com/{DEFAULT_CLASSIC_GITHUB_REPO}"),
+    ];
+    if let Some(config) = config {
+        for server in config.servers.iter().flatten() {
+            if !server.host.trim().is_empty() {
+                allowed.push(format!("https://{}/", account_domain(&server.host)));
+            }
+            if let Some(repo) = server.github_repo.as_deref() {
+                allowed.push(format!("https://github.com/{repo}"));
+            }
+        }
+    }
+    allowed
+}
+
+fn url_matches_allowed_prefix(url: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    if prefix.ends_with('/') {
+        url.starts_with(prefix)
+    } else {
+        url.eq_ignore_ascii_case(prefix)
+            || url
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                && url.as_bytes().get(prefix.len()) == Some(&b'/')
+    }
+}
+
+fn is_allowed_external_url(url: &str, config: Option<&LauncherConfig>) -> bool {
+    allowed_external_url_prefixes(config)
+        .iter()
+        .any(|prefix| url_matches_allowed_prefix(url, prefix))
+}
+
 #[tauri::command]
 async fn get_news() -> LauncherResult<Vec<NewsItem>> {
     tauri::async_runtime::spawn_blocking(fetch_news)
@@ -2928,17 +3801,8 @@ async fn get_news() -> LauncherResult<Vec<NewsItem>> {
 
 #[tauri::command]
 fn open_link(url: String) -> LauncherResult<()> {
-    let site = load_config()
-        .ok()
-        .and_then(|config| connected_server(&config).ok())
-        .map(|server| format!("https://{}/", account_domain(&server.host)))
-        .unwrap_or_default();
-    let allowed = [
-        "https://openshores.net/",
-        "https://github.com/Norway174/OpenShores-Launcher",
-        site.as_str(),
-    ];
-    if !allowed.iter().any(|prefix| !prefix.is_empty() && url.starts_with(prefix)) {
+    let config = load_config().ok();
+    if !is_allowed_external_url(&url, config.as_ref()) {
         return Err("Blocked external URL.".to_string());
     }
     open::that(url).map_err(error_string)
@@ -2965,13 +3829,8 @@ async fn open_changelog(
     if title.trim().is_empty() || changelog.trim().is_empty() {
         return Err("No changelog is available for this update.".to_string());
     }
-    let site = load_config()
-        .ok()
-        .and_then(|config| connected_server(&config).ok())
-        .map(|server| format!("https://{}/", account_domain(&server.host)))
-        .unwrap_or_default();
-    let known = ["https://github.com/", "https://openshores.net/", site.as_str()];
-    if !known.iter().any(|prefix| !prefix.is_empty() && release_url.starts_with(prefix)) {
+    let config = load_config().ok();
+    if !is_allowed_external_url(&release_url, config.as_ref()) {
         return Err("The release URL is not a known address.".to_string());
     }
     *state.changelog.lock().map_err(error_string)? = Some(ChangelogPayload {
@@ -3020,8 +3879,11 @@ async fn check_updates(
 }
 
 #[tauri::command]
-async fn check_game_update() -> LauncherResult<UpdaterStatusPayload> {
-    tauri::async_runtime::spawn_blocking(check_game_update_sync)
+async fn check_game_update(
+    state: State<'_, AppState>,
+) -> LauncherResult<UpdaterStatusPayload> {
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || check_game_update_sync(&backend))
         .await
         .map_err(error_string)?
 }
@@ -3425,31 +4287,211 @@ X: y"] {
     }
 
     #[test]
-    fn a_launcher_offer_is_checked_and_compared() {
-        let offer = |version: &str, url: &str, sha: &str| LauncherOffer {
-            version: version.to_string(),
-            size: 1,
-            sha256: sha.to_string(),
-            url: url.to_string(),
-            notes: String::new(),
-        };
-        let sha = "ab".repeat(32);
-        assert!(offer("2.0.1", "/api/launcher/download", &sha).usable());
-        for (version, url, digest) in [
-            ("", "/api/launcher/download", sha.as_str()),
-            ("2.0.1 beta", "/api/launcher/download", sha.as_str()),
-            ("2.0.1", "https://elsewhere.example/launcher.exe", sha.as_str()),
-            ("2.0.1", "/api/../secret", sha.as_str()),
-            ("2.0.1", "/api/launcher/download", "short"),
+    fn github_repo_urls_are_normalized_and_validated() {
+        assert_eq!(
+            normalize_github_repo("https://github.com/Celarious/OpenShores-Classic/releases").unwrap(),
+            "Celarious/OpenShores-Classic"
+        );
+        assert_eq!(
+            normalize_github_repo("https://github.com/Celarious/OpenShores-Classic/releases/latest").unwrap(),
+            "Celarious/OpenShores-Classic"
+        );
+        assert_eq!(
+            normalize_github_repo("https://github.com/Celarious/OpenShores-Classic.git").unwrap(),
+            "Celarious/OpenShores-Classic"
+        );
+        assert_eq!(
+            normalize_github_repo("github.com/Celarious/OpenShores-Classic").unwrap(),
+            "Celarious/OpenShores-Classic"
+        );
+        assert_eq!(
+            normalize_github_repo("Celarious/OpenShores-Classic").unwrap(),
+            "Celarious/OpenShores-Classic"
+        );
+        for bad in [
+            "",
+            "Celarious",
+            "https://gitlab.com/Celarious/OpenShores-Classic",
+            "https://github.com/Celarious",
+            "https://github.com/../etc",
+            "ftp://github.com/Celarious/OpenShores-Classic",
         ] {
-            assert!(!offer(version, url, digest).usable(), "{version} {url}");
+            assert!(normalize_github_repo(bad).is_err(), "{bad}");
         }
-        assert!(offer("2.0.1", "/api/x", &sha).newer_than("2.0.0"));
-        assert!(offer("2.1.0", "/api/x", &sha).newer_than("2.0.9"));
-        assert!(!offer("2.0.0", "/api/x", &sha).newer_than("2.0.0"));
-        assert!(!offer("1.9.9", "/api/x", &sha).newer_than("2.0.0"));
-        assert!(offer("spring", "/api/x", &sha).newer_than("2.0.0"));
-        assert!(!offer("spring", "/api/x", &sha).newer_than("Spring"));
+    }
+
+    #[test]
+    fn default_servers_seed_both_entries_and_respect_deletions() {
+        let root = PathBuf::from("/tmp/openshores-test-root");
+        let mut fresh = LauncherConfig::default();
+        assert!(seed_default_servers_in_config(&mut fresh, &root));
+        let servers = fresh.servers.as_ref().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].id, DEFAULT_SERVER_ID);
+        assert_eq!(servers[0].distribution, DistributionMethod::Server);
+        assert_eq!(servers[1].id, DEFAULT_CLASSIC_SERVER_ID);
+        assert_eq!(servers[1].nickname, DEFAULT_CLASSIC_SERVER_NAME);
+        assert_eq!(servers[1].distribution, DistributionMethod::Github);
+        assert_eq!(
+            servers[1].github_repo.as_deref(),
+            Some(DEFAULT_CLASSIC_GITHUB_REPO)
+        );
+        assert_ne!(servers[0].install_path, servers[1].install_path);
+
+        // Removing a seeded default keeps it removed on subsequent loads.
+        fresh
+            .servers
+            .as_mut()
+            .unwrap()
+            .retain(|server| server.id != DEFAULT_CLASSIC_SERVER_ID);
+        assert!(!seed_default_servers_in_config(&mut fresh, &root));
+        assert_eq!(fresh.servers.as_ref().unwrap().len(), 1);
+
+        // Upgrading a legacy config preserves its OpenShores install path and adds Classic once.
+        let mut legacy: LauncherConfig = serde_json::from_str(
+            r#"{"installPath":"/custom/OpenShores","servers":[{"id":"openshores","nickname":"OpenShores","host":"openshores.net"}]}"#,
+        )
+        .unwrap();
+        assert!(seed_default_servers_in_config(&mut legacy, &root));
+        let legacy_servers = legacy.servers.as_ref().unwrap();
+        assert_eq!(legacy_servers.len(), 2);
+        assert_eq!(
+            legacy_servers[0].install_path.as_deref(),
+            Some("/custom/OpenShores")
+        );
+        assert_eq!(legacy_servers[1].id, DEFAULT_CLASSIC_SERVER_ID);
+    }
+
+    #[test]
+    fn duplicate_server_names_get_distinct_install_paths() {
+        let root = PathBuf::from("/tmp/openshores-install-root");
+        let first = unique_install_path_for_server(&root, "My Universe", "server-1", &[]);
+        let second = unique_install_path_for_server(
+            &root,
+            "My Universe",
+            "server-2",
+            &[first.clone()],
+        );
+        let third = unique_install_path_for_server(
+            &root,
+            "My Universe",
+            "server-3",
+            &[first.clone(), second.clone()],
+        );
+        assert_eq!(first, root.join("My Universe"));
+        assert_eq!(second, root.join("My Universe 2"));
+        assert_eq!(third, root.join("My Universe 3"));
+    }
+
+    #[test]
+    fn github_client_and_launcher_release_selection_works() {
+        let release = LauncherRelease {
+            tag_name: "v1.2.0".to_string(),
+            name: Some("OpenShores Classic 1.2.0".to_string()),
+            html_url: "https://github.com/Celarious/OpenShores-Classic/releases/tag/v1.2.0"
+                .to_string(),
+            body: Some("Notes".to_string()),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                GithubAsset {
+                    name: "OS_Classic-linux-x86_64.zip".to_string(),
+                    browser_download_url: "https://example.invalid/linux.zip".to_string(),
+                    digest: Some("sha256:aaa".to_string()),
+                    size: 10,
+                },
+                GithubAsset {
+                    name: "OS_Classic-windows-x64.zip".to_string(),
+                    browser_download_url: "https://example.invalid/win.zip".to_string(),
+                    digest: Some("sha256:bbb".to_string()),
+                    size: 12,
+                },
+            ],
+        };
+        assert_eq!(
+            select_github_client_asset(&release, true).unwrap().name,
+            "OS_Classic-linux-x86_64.zip"
+        );
+        assert_eq!(
+            select_github_client_asset(&release, false).unwrap().name,
+            "OS_Classic-windows-x64.zip"
+        );
+        assert!(release_is_newer("v1.2.1", None, Some("v1.2.0"), None));
+        assert!(!release_is_newer("v1.2.0", Some("sha256:aaa"), Some("v1.2.0"), Some("sha256:aaa")));
+        assert!(release_is_newer("v1.2.0", Some("sha256:bbb"), Some("v1.2.0"), Some("sha256:aaa")));
+        assert!(release_is_newer("nightly-2", None, Some("nightly-1"), None));
+
+        let launcher_releases = vec![
+            LauncherRelease {
+                tag_name: "v1.0.17".to_string(),
+                name: None,
+                html_url: "https://github.com/Norway174/OpenShores-Launcher/releases/tag/v1.0.17".to_string(),
+                body: None,
+                draft: false,
+                prerelease: false,
+                assets: vec![GithubAsset {
+                    name: LAUNCHER_FILE.to_string(),
+                    browser_download_url: "https://example.invalid/launcher.exe".to_string(),
+                    digest: Some("sha256:111".to_string()),
+                    size: 5,
+                }],
+            },
+            LauncherRelease {
+                tag_name: "v2.0.0".to_string(),
+                name: None,
+                html_url: "https://github.com/Norway174/OpenShores-Launcher/releases/tag/v2.0.0".to_string(),
+                body: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![GithubAsset {
+                    name: LAUNCHER_FILE.to_string(),
+                    browser_download_url: "https://example.invalid/launcher2.exe".to_string(),
+                    digest: Some("sha256:222".to_string()),
+                    size: 5,
+                }],
+            },
+        ];
+        let (picked_version, _, picked_asset) =
+            select_newest_launcher_release(&launcher_releases, LAUNCHER_FILE).unwrap();
+        assert_eq!(picked_version.to_string(), "1.0.17");
+        assert_eq!(picked_asset.name, LAUNCHER_FILE);
+    }
+
+    #[test]
+    fn external_url_allowlist_permits_configured_github_repos_only() {
+        let mut config = LauncherConfig::default();
+        seed_default_servers_in_config(&mut config, Path::new("/tmp/root"));
+        assert!(is_allowed_external_url(
+            "https://github.com/Norway174/OpenShores-Launcher/releases/tag/v1.0.16",
+            Some(&config)
+        ));
+        assert!(is_allowed_external_url(
+            "https://github.com/Celarious/OpenShores-Classic/releases/tag/v0.1.0",
+            Some(&config)
+        ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/Celarious/OpenShores-Classic-Evil/releases",
+            Some(&config)
+        ));
+        assert!(!is_allowed_external_url(
+            "https://evil.example/phishing",
+            Some(&config)
+        ));
+    }
+
+    #[test]
+    fn classic_server_uses_separate_registry_path_and_platform_exe_candidates() {
+        let classic = default_classic_server();
+        assert_eq!(
+            account_registry_path_for_server(&classic),
+            CLASSIC_ACCOUNT_REGISTRY_PATH
+        );
+        assert_ne!(ACCOUNT_REGISTRY_PATH, CLASSIC_ACCOUNT_REGISTRY_PATH);
+        let linux_candidates = executable_candidates_for_server(&classic, None, true);
+        assert_eq!(linux_candidates.first().map(String::as_str), Some("OS_Classic"));
+        assert!(linux_candidates.iter().any(|name| name == "OS_Classic.exe"));
+        let win_candidates = executable_candidates_for_server(&classic, None, false);
+        assert_eq!(win_candidates.first().map(String::as_str), Some("OS_Classic.exe"));
     }
 
     #[test]

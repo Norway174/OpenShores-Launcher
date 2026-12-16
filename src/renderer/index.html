@@ -18,7 +18,7 @@
       <div class="workspace">
         <nav id="section-nav" class="section-nav hidden" aria-label="Launcher sections">
           <button class="nav-item active" data-view="home">Overview</button>
-          <button class="nav-item hidden" data-view="servers">Servers</button>
+          <button class="nav-item" data-view="servers">Servers</button>
           <span id="account-tab-wrap" class="nav-tooltip" data-tooltip="Connect to a server first">
             <button id="account-tab" class="nav-item" data-view="account" disabled>Account</button>
           </span>
@@ -30,17 +30,21 @@
         </nav>
 
         <section id="home-view" class="view active">
+          <div id="overview-server-bar" class="overview-server-bar hidden">
+            <label for="overview-server-select">SERVER</label>
+            <select id="overview-server-select" aria-label="Selected server"></select>
+          </div>
           <div class="overview-grid">
             <div class="status-panel">
               <div class="panel-heading">
-                <span>OPENSHORES CLIENT</span>
+                <span id="client-heading">OPENSHORES CLIENT</span>
                 <div id="version-badge" class="badge hidden"></div>
               </div>
               <div class="status-title">
                 <span id="status-dot" class="large-dot"></span>
                 <span id="status-text">Checking installation…</span>
               </div>
-              <p class="status-copy">OpenShores, installed and kept up to date from the website.</p>
+              <p id="status-copy" class="status-copy">OpenShores, installed and kept up to date from the website.</p>
 
               <div id="news" class="news hidden">
                 <span class="news-heading">NEWS</span>
@@ -74,7 +78,7 @@
             <aside class="quick-info">
               <div><span>GAME SOURCE</span><strong id="game-source">No server selected</strong></div>
               <div><span>GAME VERSION</span><strong id="game-version">Not installed</strong></div>
-              <div><span>INSTALL MODE</span><strong>Managed & verified</strong></div>
+              <div><span>INSTALL MODE</span><strong id="install-mode">Managed &amp; verified</strong></div>
               <section id="linux-info"></section>
             </aside>
           </div>
@@ -139,17 +143,17 @@
             <h2>Game settings</h2>
             <div class="settings-list">
               <div class="path-setting">
-                <label>Game installation folder</label>
+                <label id="install-path-label">Game installation folder</label>
                 <div class="path-row"><div id="install-path" class="path-value">—</div><button id="open-folder" class="secondary" disabled>Open folder</button><button id="choose-folder" class="secondary">Browse…</button></div>
               </div>
-              <div class="setting-row"><div><strong>Refresh game files</strong><p>Compare the installed version with the website and apply every patch that is missing, in order.</p></div><span class="update-button-wrap" data-tooltip=""><button id="refresh-game" class="secondary update-task-button"><span class="button-label">Update game</span><span class="button-progress"></span></button></span></div>
+              <div class="setting-row"><div><strong>Refresh game files</strong><p>Check the selected server's client source and install any available updates.</p></div><span class="update-button-wrap" data-tooltip=""><button id="refresh-game" class="secondary update-task-button"><span class="button-label">Update game</span><span class="button-progress"></span></button></span></div>
               <div class="setting-row danger-row"><div><strong>Uninstall game</strong><p>Remove only launcher-managed files from the selected folder.</p></div><button id="uninstall" class="danger">Uninstall</button></div>
             </div>
           </div>
           <div class="settings-group">
             <h2>Launcher settings</h2>
             <div class="settings-list">
-              <div class="setting-row"><div><strong>Launcher updates</strong><p>Check the website for a newer launcher.</p><p id="update-check-result" class="update-check-result hidden" role="status" aria-live="polite"></p></div><span class="update-button-wrap" data-tooltip=""><button id="check-updates" class="secondary update-task-button"><span class="button-label">Check now</span><span class="button-progress"></span></button></span></div>
+              <div class="setting-row"><div><strong>Launcher updates</strong><p>Check GitHub for a newer launcher.</p><p id="update-check-result" class="update-check-result hidden" role="status" aria-live="polite"></p></div><span class="update-button-wrap" data-tooltip=""><button id="check-updates" class="secondary update-task-button"><span class="button-label">Check now</span><span class="button-progress"></span></button></span></div>
               <div class="setting-row theme-setting-row">
                 <div><strong>Theme</strong><p>Choose a built-in theme or customize the launcher with CSS.</p></div>
                 <div class="theme-controls">
@@ -190,9 +194,24 @@
       <input id="server-edit-id" type="hidden">
       <label for="server-nickname">Nickname</label>
       <input id="server-nickname" type="text" maxlength="48" placeholder="My server">
-      <label for="server-host">Server address</label>
+      <label for="server-distribution">Client distribution</label>
+      <select id="server-distribution">
+        <option value="server">Server patch API (OpenShores)</option>
+        <option value="github">GitHub Releases</option>
+      </select>
+      <div id="server-github-field" class="hidden">
+        <label for="server-github-repo">GitHub repository URL</label>
+        <input id="server-github-repo" type="text" maxlength="255" placeholder="https://github.com/owner/repo/releases">
+        <p class="field-help">Downloads the latest release archive (.zip or .7z) from this repository.</p>
+      </div>
+      <label id="server-host-label" for="server-host">Server address</label>
       <input id="server-host" type="text" maxlength="255" placeholder="play.example.net">
-      <p class="field-help">Enter a hostname without a path. Account requests use its base domain.</p>
+      <p id="server-host-help" class="field-help">Enter a hostname without a path. Account requests use its base domain.</p>
+      <div id="server-executable-field" class="hidden">
+        <label for="server-executable">Client executable (optional)</label>
+        <input id="server-executable" type="text" maxlength="120" placeholder="Auto-detect (e.g. OS_Classic.exe or OS_Classic)">
+        <p class="field-help">Leave blank to auto-detect from the release archive.</p>
+      </div>
       <div id="server-modal-error" class="error-box hidden"></div>
       <div class="dialog-actions"><button id="cancel-server-modal" class="secondary">Cancel</button><button id="save-server" class="primary">Save server</button></div>
     </section>

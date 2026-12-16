@@ -22,8 +22,8 @@ window.launcher = {
   openThemeEditor: themeId => invoke('open_theme_editor', { themeId }),
   finishThemeElementPicker: selector => invoke('finish_theme_element_picker', { selector }),
   uninstall: () => invoke('uninstall_game'),
-  addServer: (nickname, host) => invoke('add_server', { nickname, host }),
-  editServer: (serverId, nickname, host) => invoke('edit_server', { serverId, nickname, host }),
+  addServer: (nickname, host, distribution, githubRepo, executable) => invoke('add_server', { nickname, host, distribution, githubRepo, executable }),
+  editServer: (serverId, nickname, host, distribution, githubRepo, executable) => invoke('edit_server', { serverId, nickname, host, distribution, githubRepo, executable }),
   removeServer: serverId => invoke('remove_server', { serverId }),
   connectServer: (serverId, force = false) => invoke('connect_server', { serverId, force }),
   refreshServerStatus: serverId => invoke('refresh_server_status', { serverId }),
@@ -76,6 +76,9 @@ const LOG_RENDER_OVERSCAN = 80;
 const LOG_FONT_SIZE_MIN = 8;
 const LOG_FONT_SIZE_MAX = 24;
 let serverRefreshBusy = false;
+let serverSwitchBusy = false;
+let newsGeneration = 0;
+const newsCache = new Map();
 let registering = false;
 const launchingProcesses = new Set();
 let pendingStopProcess = null;
@@ -508,10 +511,20 @@ function statusLabel(value) {
 function renderServiceState() {
   const indicator = $('#service-state');
   const server = connectedServer();
-  const online = !!server && ['login', 'scene', 'chat'].every(service => server.status?.[service] === 'online');
+  const isGithub = server?.distribution === 'github';
+  const hasHost = !!server?.host?.trim();
+  const online = !!server && hasHost && ['login', 'scene', 'chat'].every(service => server.status?.[service] === 'online');
+  const optional = !!server && isGithub && !online;
   indicator.classList.toggle('online', online);
-  indicator.classList.toggle('offline', !online);
-  indicator.querySelector('span').textContent = online ? 'ONLINE' : server ? 'OFFLINE' : 'NOT CONNECTED';
+  indicator.classList.toggle('optional', optional);
+  indicator.classList.toggle('offline', !online && !optional);
+  indicator.querySelector('span').textContent = online
+    ? 'ONLINE'
+    : optional
+      ? 'GITHUB'
+      : server
+        ? 'OFFLINE'
+        : 'NOT CONNECTED';
 }
 
 function makeStatus(name, value) {
@@ -532,43 +545,52 @@ function renderServers() {
   const servers = state.servers || [];
   $('#server-empty').classList.toggle('hidden', servers.length > 0);
   for (const server of servers) {
+    const isGithub = server.distribution === 'github';
+    const hasHost = !!server.host?.trim();
+    const isSelected = server.id === state.connectedServerId;
     const card = document.createElement('article');
-    card.className = `server-card${server.id === state.connectedServerId ? ' connected' : ''}`;
+    card.className = `server-card${isSelected ? ' connected' : ''}`;
     const top = document.createElement('div');
     top.className = 'server-card-top';
     const identity = document.createElement('div');
     const title = document.createElement('h2');
     title.textContent = server.nickname;
     const host = document.createElement('p');
-    host.textContent = server.host;
+    if (isGithub) {
+      const repoLabel = server.githubRepo ? `github.com/${server.githubRepo}` : 'GitHub Releases';
+      host.textContent = hasHost ? `${repoLabel} · ${server.host}` : repoLabel;
+    } else {
+      host.textContent = server.host;
+    }
     identity.append(title, host);
-    const online = ['login', 'scene', 'chat'].every(service => server.status?.[service] === 'online');
+    if (isGithub) {
+      const badge = document.createElement('span');
+      badge.className = 'server-source-badge';
+      badge.textContent = 'GitHub Releases';
+      identity.append(badge);
+    }
+    const anyProcessRunning = state.gameRunning || state.designerRunning;
     const connect = document.createElement('button');
-    connect.className = server.id === state.connectedServerId ? 'secondary connected-button' : 'primary compact';
+    connect.className = isSelected ? 'secondary connected-button' : 'primary compact';
     connect.dataset.action = 'connect';
     connect.dataset.serverId = server.id;
-    connect.textContent = server.id === state.connectedServerId ? 'Disconnect' : 'Connect';
-    const developerConnect = state.developerMode && server.id !== state.connectedServerId && !online;
-    connect.disabled = server.id !== state.connectedServerId && !online && !developerConnect;
-    connect.classList.toggle('developer-force-connect', developerConnect);
-    if (developerConnect) {
-      connect.dataset.forceConnect = 'true';
-      connect.setAttribute('aria-disabled', 'true');
-      connect.title = 'Unavailable. Double-click to connect in Developer mode.';
-    } else {
-      connect.title = connect.disabled ? 'This server must be online before you can connect.' : '';
-    }
+    connect.textContent = isSelected ? 'Selected' : 'Select';
+    connect.disabled = isSelected || busy || anyProcessRunning;
+    connect.title = anyProcessRunning && !isSelected ? 'Close the running game before switching servers.' : '';
     const controls = document.createElement('div');
     controls.className = 'server-card-controls';
     const tools = document.createElement('div');
     tools.className = 'server-card-tools';
-    const refresh = document.createElement('button');
-    refresh.className = 'icon-button';
-    refresh.dataset.action = 'refresh';
-    refresh.dataset.serverId = server.id;
-    refresh.setAttribute('aria-label', `Refresh ${server.nickname}`);
-    refresh.title = 'Refresh server status';
-    refresh.textContent = 'Refresh';
+    if (hasHost) {
+      const refresh = document.createElement('button');
+      refresh.className = 'icon-button';
+      refresh.dataset.action = 'refresh';
+      refresh.dataset.serverId = server.id;
+      refresh.setAttribute('aria-label', `Refresh ${server.nickname}`);
+      refresh.title = 'Refresh server status';
+      refresh.textContent = 'Refresh';
+      tools.append(refresh);
+    }
     const edit = document.createElement('button');
     edit.className = 'icon-button';
     edit.dataset.action = 'edit';
@@ -583,16 +605,24 @@ function renderServers() {
     remove.setAttribute('aria-label', `Remove ${server.nickname}`);
     remove.title = 'Remove server';
     remove.textContent = '×';
-    tools.append(refresh, edit, remove);
+    tools.append(edit, remove);
     controls.append(tools, connect);
     top.append(identity, controls);
     const services = document.createElement('div');
-    services.className = 'server-services';
-    services.append(
-      makeStatus('Login Server', server.status?.login),
-      makeStatus('Scene Server', server.status?.scene),
-      makeStatus('Chat Server', server.status?.chat)
-    );
+    if (isGithub && !hasHost) {
+      services.className = 'server-services server-services-optional';
+      const note = document.createElement('span');
+      note.className = 'server-optional-note';
+      note.textContent = 'Direct launch · login and server status optional.';
+      services.append(note);
+    } else {
+      services.className = 'server-services';
+      services.append(
+        makeStatus('Login Server', server.status?.login),
+        makeStatus('Scene Server', server.status?.scene),
+        makeStatus('Chat Server', server.status?.chat)
+      );
+    }
     card.append(top, services);
     list.append(card);
   }
@@ -600,11 +630,24 @@ function renderServers() {
 
 function renderAccount() {
   const server = connectedServer();
+  const hasHost = !!server?.host?.trim();
   const tab = $('#account-tab');
-  tab.disabled = !server;
-  $('#account-tab-wrap').classList.toggle('tooltip-enabled', !server);
-  if (!server && tab.classList.contains('active')) switchView('home');
-  $('#account-server-copy').textContent = server ? `Connected to ${server.nickname} · ${server.host}` : 'Connect to a server to continue.';
+  tab.disabled = !server || !hasHost;
+  const wrap = $('#account-tab-wrap');
+  wrap.classList.toggle('tooltip-enabled', !server || !hasHost);
+  wrap.dataset.tooltip = !server
+    ? 'Connect to a server first'
+    : !hasHost
+      ? 'No account host configured for this server'
+      : '';
+  if ((!server || !hasHost) && tab.classList.contains('active')) switchView('home');
+  $('#account-server-copy').textContent = !server
+    ? 'Connect to a server to continue.'
+    : !hasHost
+      ? `${server.nickname} uses direct GitHub releases without an account host.`
+      : server.distribution === 'github'
+        ? `Optional login for ${server.nickname} · ${server.host} (not required to download or play).`
+        : `Connected to ${server.nickname} · ${server.host}`;
   $('#account-login-title').textContent = server ? `Login to ${server.nickname}` : 'Login';
   $('#account-login-address').textContent = server?.host || '—';
   const loggedIn = !!state.accountUsername;
@@ -770,6 +813,30 @@ function openDesignerMenu() {
   $('#offline-designer-menu [role="menuitem"]').focus();
 }
 
+function renderOverviewServerSelect(anyProcessRunning) {
+  const bar = $('#overview-server-bar');
+  const select = $('#overview-server-select');
+  const servers = state.servers || [];
+  bar.classList.remove('hidden');
+  select.replaceChildren();
+  if (!servers.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = 'No servers configured';
+    select.append(option);
+    select.disabled = true;
+    return;
+  }
+  for (const server of servers) {
+    const option = document.createElement('option');
+    option.value = server.id;
+    option.textContent = server.nickname;
+    option.selected = server.id === state.connectedServerId;
+    select.append(option);
+  }
+  select.disabled = busy || anyProcessRunning || serverSwitchBusy;
+}
+
 function render(nextState = state) {
   if (!nextState) return;
   state = nextState;
@@ -779,12 +846,26 @@ function render(nextState = state) {
   $('#section-nav').classList.remove('hidden');
   $('#startup-placeholder').classList.add('hidden');
   $('#actions').classList.remove('hidden');
+  const server = connectedServer();
+  const serverName = server?.nickname || 'OpenShores';
+  const isGithub = server?.distribution === 'github';
+  $('#client-heading').textContent = `${serverName.toUpperCase()} CLIENT`;
+  $('#status-copy').textContent = !server
+    ? 'Select a server in the Servers tab to get started.'
+    : isGithub
+      ? `${serverName}, installed and updated from GitHub Releases.`
+      : `${serverName}, installed and kept up to date from the website.`;
+  $('#install-path-label').textContent = server
+    ? `Game installation folder (${serverName})`
+    : 'Game installation folder';
   $('#install-path').textContent = state.installPath;
   $('#game-version').textContent = state.installedVersion || (state.installed ? 'Unknown' : 'Not installed');
   $('#version-badge').textContent = state.installedVersion ? `VERSION ${state.installedVersion}` : '';
   $('#version-badge').classList.toggle('hidden', !state.installed || !state.installedVersion);
-  $('#game-source').textContent = connectedServer()?.host || 'No server selected';
+  $('#game-source').textContent = state.sourceLabel || 'No server selected';
+  $('#install-mode').textContent = isGithub ? 'GitHub Releases' : 'Managed & verified';
   const anyProcessRunning = state.gameRunning || state.designerRunning;
+  renderOverviewServerSelect(anyProcessRunning);
   $('#open-folder').disabled = !state.installed || busy;
   $('#uninstall').disabled = !state.installed || busy;
   $('#log-tab').classList.toggle('hidden', !state.developerMode);
@@ -797,7 +878,7 @@ function render(nextState = state) {
   $('#designer-launch-action').disabled = busy;
   $('#game-launch-open-logs').hidden = !state.developerMode;
   renderThemeControls();
-  $('#choose-folder').disabled = busy || anyProcessRunning;
+  $('#choose-folder').disabled = busy || anyProcessRunning || !server;
   $('#choose-folder').textContent = state.installed ? 'Move…' : 'Browse…';
   renderServers();
   renderAccount();
@@ -806,20 +887,29 @@ function render(nextState = state) {
   const designer = $('#offline-designer');
   const dot = $('#status-dot');
   dot.className = 'large-dot';
+  const needsLogin = !!state.loginRequired && !state.loggedIn;
   if (anyProcessRunning) {
     $('#status-text').textContent = state.gameRunning && state.designerRunning
-      ? 'OpenShores and Offline Designer are running'
-      : state.gameRunning ? 'OpenShores is running' : 'Offline Designer is running';
+      ? `${serverName} and Offline Designer are running`
+      : state.gameRunning ? `${serverName} is running` : 'Offline Designer is running';
     dot.classList.add('running');
+  } else if (!server) {
+    $('#status-text').textContent = 'No server selected';
   } else if (state.installed) {
     $('#status-text').textContent = 'Ready to play';
     dot.classList.add('ready');
-  } else if (!state.loggedIn) {
+  } else if (needsLogin) {
     $('#status-text').textContent = 'Log in to install';
   } else {
     $('#status-text').textContent = 'Not installed';
   }
-  const idleLabel = state.installed ? 'Launch OpenShores' : state.loggedIn ? 'Install OpenShores' : 'Log in to install';
+  const idleLabel = !server
+    ? 'Select a server'
+    : state.installed
+      ? `Launch ${serverName}`
+      : needsLogin
+        ? 'Log in to install'
+        : `Install ${serverName}`;
   renderProcessButton(primary, 'game', !!state.gameRunning, idleLabel, true);
   renderProcessButton($('#log-launch'), 'game', !!state.gameRunning, idleLabel, true);
   renderProcessButton(designer, 'designer', !!state.designerRunning, 'Offline Designers...', state.installed);
@@ -998,10 +1088,11 @@ async function runMaintenanceItem(item) {
     render();
     state = { ...state, ...(await window.launcher.install()) };
     removeUpdateBanner(item.kind);
+    const serverName = connectedServer()?.nickname || 'OpenShores';
     setUpdateTask(
       item.kind,
       'current',
-      state.installedVersion ? `OpenShores ${state.installedVersion} is up to date.` : 'OpenShores is up to date.'
+      state.installedVersion ? `${serverName} ${state.installedVersion} is up to date.` : `${serverName} is up to date.`
     );
   } catch (error) {
     const message = error?.message || String(error);
@@ -1085,10 +1176,25 @@ document.querySelectorAll('.nav-item').forEach(button => button.addEventListener
   }
 }));
 
+function syncServerDialogFields() {
+  const isGithub = $('#server-distribution').value === 'github';
+  $('#server-github-field').classList.toggle('hidden', !isGithub);
+  $('#server-executable-field').classList.toggle('hidden', !isGithub);
+  $('#server-host-label').textContent = isGithub ? 'Server address (optional)' : 'Server address';
+  $('#server-host').placeholder = isGithub ? 'Optional (e.g. localhost or play.example.net)' : 'play.example.net';
+  $('#server-host-help').textContent = isGithub
+    ? 'Optional for GitHub servers. Leave blank to launch directly, or enter a host for optional status and login.'
+    : 'Enter a hostname without a path. Account requests use its base domain.';
+}
+
 function showServerDialog(server = null) {
   $('#server-edit-id').value = server?.id || '';
   $('#server-nickname').value = server?.nickname || '';
+  $('#server-distribution').value = server?.distribution || 'github';
+  $('#server-github-repo').value = server?.githubRepo ? `https://github.com/${server.githubRepo}` : '';
   $('#server-host').value = server?.host || '';
+  $('#server-executable').value = server?.executable || '';
+  syncServerDialogFields();
   $('#server-dialog-title').textContent = server ? 'Edit server' : 'Add server';
   $('#server-modal-error').classList.add('hidden');
   $('#server-modal').classList.remove('hidden');
@@ -1096,6 +1202,17 @@ function showServerDialog(server = null) {
 }
 
 function closeServerDialog() { $('#server-modal').classList.add('hidden'); }
+
+function handleActiveServerChanged() {
+  setUpdateTask('game', 'idle');
+  removeUpdateBanner('game');
+  removeUpdateBanner('login');
+  const server = connectedServer();
+  const cached = server?.id ? newsCache.get(server.id) : null;
+  renderNewsItems(cached || []);
+  loadNews();
+  if (state?.installed) enqueueMaintenance('game', 'check');
+}
 
 async function updateServerState(operation, errorTarget = '#server-error') {
   const error = $(errorTarget);
@@ -1120,7 +1237,29 @@ async function withMinimumDelay(operation, milliseconds = 650) {
   }
 }
 
+$('#overview-server-select').addEventListener('change', async event => {
+  const selectedId = event.currentTarget.value;
+  if (!selectedId || selectedId === state?.connectedServerId || serverSwitchBusy) return;
+  serverSwitchBusy = true;
+  clearError();
+  newsGeneration += 1;
+  renderNewsItems(newsCache.get(selectedId) || []);
+  renderOverviewServerSelect(state.gameRunning || state.designerRunning);
+  try {
+    render(await window.launcher.connectServer(selectedId, false));
+    handleActiveServerChanged();
+  } catch (error) {
+    showError(error);
+    try { render(await window.launcher.getState()); } catch (_) { /* Keep the last known state. */ }
+    renderNewsItems(newsCache.get(state?.connectedServerId) || []);
+  } finally {
+    serverSwitchBusy = false;
+    renderOverviewServerSelect(state.gameRunning || state.designerRunning);
+  }
+});
+
 $('#add-server').addEventListener('click', () => showServerDialog());
+$('#server-distribution').addEventListener('change', syncServerDialogFields);
 $('#refresh-servers').addEventListener('click', () => refreshServerStatuses(true));
 $('#cancel-server-modal').addEventListener('click', closeServerDialog);
 $('#dismiss-server-modal').addEventListener('click', closeServerDialog);
@@ -1128,30 +1267,32 @@ $('#server-modal').addEventListener('click', event => { if (event.target === eve
 $('#save-server').addEventListener('click', async () => {
   const id = $('#server-edit-id').value;
   const nickname = $('#server-nickname').value;
+  const distribution = $('#server-distribution').value;
+  const githubRepo = distribution === 'github' ? $('#server-github-repo').value : null;
   const host = $('#server-host').value;
+  const executable = distribution === 'github' ? ($('#server-executable').value.trim() || null) : null;
   $('#save-server').disabled = true;
   const saved = await updateServerState(
-    () => id ? window.launcher.editServer(id, nickname, host) : window.launcher.addServer(nickname, host),
+    () => id
+      ? window.launcher.editServer(id, nickname, host, distribution, githubRepo, executable)
+      : window.launcher.addServer(nickname, host, distribution, githubRepo, executable),
     '#server-modal-error'
   );
   $('#save-server').disabled = false;
   if (saved) {
     closeServerDialog();
     refreshServerStatuses();
+    if (id && id === state?.connectedServerId) handleActiveServerChanged();
   }
 });
 
 async function connectFromServerButton(button, server, force = false) {
-  const connecting = server.id !== state.connectedServerId;
-  if (connecting) {
-    button.disabled = true;
-    button.classList.add('connecting');
-    button.textContent = 'Connecting';
-  }
-  const connected = await updateServerState(() => connecting
-    ? withMinimumDelay(() => window.launcher.connectServer(server.id, force))
-    : window.launcher.connectServer(null));
-  if (!connected) {
+  if (server.id === state.connectedServerId) return;
+  button.disabled = true;
+  const connected = await updateServerState(() => window.launcher.connectServer(server.id, force));
+  if (connected) {
+    handleActiveServerChanged();
+  } else {
     try { render(await window.launcher.getState()); } catch (_) { /* Keep the last known state. */ }
   }
 }
@@ -1173,7 +1314,9 @@ $('#server-list').addEventListener('click', async event => {
   }
   if (button.dataset.action === 'remove') {
     if (!window.confirm(`Remove ${server.nickname} from your server list?`)) return;
-    await updateServerState(() => window.launcher.removeServer(server.id));
+    const wasSelected = server.id === state.connectedServerId;
+    const removed = await updateServerState(() => window.launcher.removeServer(server.id));
+    if (removed && wasSelected) handleActiveServerChanged();
     return;
   }
   if (button.dataset.action === 'connect') {
@@ -1271,7 +1414,7 @@ async function refreshServerStatuses(manual = false) {
 function openStopModal(process) {
   pendingStopProcess = process;
   stopModalPreviousFocus = document.activeElement;
-  const label = process === 'designer' ? 'Offline Designer' : 'OpenShores';
+  const label = process === 'designer' ? 'Offline Designer' : (connectedServer()?.nickname || 'OpenShores');
   $('#stop-process-name').textContent = label;
   $('#stop-process-modal').classList.remove('hidden');
   window.setTimeout(() => $('#cancel-stop-process').focus(), 0);
@@ -1291,8 +1434,9 @@ function openAccountToLogIn() {
 
 function handleGameAction() {
   if (state.gameRunning) openStopModal('game');
+  else if (!connectedServer()) switchView('servers');
   else if (state.installed) launchProcess('game', window.launcher.launch);
-  else if (!state.loggedIn) openAccountToLogIn();
+  else if (state.loginRequired && !state.loggedIn) openAccountToLogIn();
   else runOperation(window.launcher.install);
 }
 
@@ -1578,9 +1722,7 @@ creatorCredit.addEventListener('click', () => {
   if (creatorHeartsUnlocked) releaseCreatorHearts(3);
 });
 
-async function loadNews() {
-  let items = [];
-  try { items = await window.launcher.getNews(); } catch (_) { }
+function renderNewsItems(items) {
   const list = $('#news-list');
   list.replaceChildren();
   for (const item of items) {
@@ -1604,6 +1746,21 @@ async function loadNews() {
   $('#news').classList.toggle('hidden', items.length === 0);
 }
 
+async function loadNews() {
+  const generation = ++newsGeneration;
+  const server = connectedServer();
+  if (!server || !server.host?.trim()) {
+    if (server?.id) newsCache.set(server.id, []);
+    renderNewsItems([]);
+    return;
+  }
+  let items = [];
+  try { items = await window.launcher.getNews(); } catch (_) { }
+  if (generation !== newsGeneration || connectedServer()?.id !== server.id) return;
+  newsCache.set(server.id, items);
+  renderNewsItems(items);
+}
+
 async function loadLinuxState() {
   linuxState = {
     winePath: null,
@@ -1612,14 +1769,14 @@ async function loadLinuxState() {
 
   try {
     linuxState.winePath = (await window.launcher.checkPath("wine")).path;
-  } catch (error) {
-    showError(`wine - Missing from $PATH: ${error?.message || String(error)}`);
+  } catch (_) {
+    linuxState.winePath = null;
   }
 
   try {
     linuxState.patcherPath = (await window.launcher.checkPath("hpatchz")).path;
-  } catch (error) {
-    showError(`hpatchz (HDiffPatch) - Missing from $PATH: ${error?.message || String(error)}`)
+  } catch (_) {
+    linuxState.patcherPath = null;
   }
 
   try {

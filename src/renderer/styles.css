@@ -57,12 +57,20 @@ main { position: relative; height: 100%; overflow: hidden; }
 .service-state i { width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: #777; }
 .service-state.online i { background: var(--green); box-shadow: 0 0 7px rgba(99, 198, 139, .55); }
 .service-state.offline i { background: #8c5555; box-shadow: none; }
+.service-state.optional i { background: #58a9d1; box-shadow: 0 0 7px rgba(88, 169, 209, .45); }
 .version { margin-left: 17px; }
 .view { min-height: 0; flex: 1; display: none; padding: 20px; overflow: auto; }
 .view.active { display: block; animation: enter .15s ease-out; }
 @keyframes enter { from { opacity: 0; transform: translateY(2px); } }
-.overview-grid { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 190px; gap: 14px; }
-.status-panel, .quick-info, .settings-list { border: 1px solid var(--line); background: rgba(0, 0, 0, .12); }
+#home-view { padding: 14px 20px 18px; }
+#home-view.active { display: flex; flex-direction: column; gap: 12px; }
+.overview-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 190px; gap: 14px; }
+.overview-server-bar, .status-panel, .quick-info, .settings-list { border: 1px solid var(--line); background: rgba(0, 0, 0, .12); }
+.overview-server-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 12px; padding: 8px 14px; }
+.overview-server-bar label { flex: 0 0 auto; color: var(--muted); font-size: 9px; letter-spacing: 1.4px; }
+.overview-server-bar select { min-width: 0; max-width: 280px; flex: 1; height: 30px; padding: 0 28px 0 10px; border: 1px solid #494949; border-radius: 2px; color: #eee; background: #202020; font: inherit; font-size: 11px; cursor: pointer; }
+.overview-server-bar select:focus { border-color: #5c9ab8; outline: none; }
+.overview-server-bar select:disabled { opacity: .45; cursor: default; }
 .status-panel { min-height: 216px; display: flex; flex-direction: column; padding: 18px; }
 .panel-heading { min-height: 21px; display: flex; align-items: flex-start; justify-content: space-between; color: #8d8d8d; font-size: 9px; letter-spacing: 1.45px; }
 .badge { padding: 3px 6px; border: 1px solid #467a5a; color: #85d9a5; background: #203b2b; font-size: 8px; letter-spacing: 1px; }
@@ -117,7 +125,7 @@ main { position: relative; height: 100%; overflow: hidden; }
 .quick-info div { display: flex; flex-direction: column; gap: 5px; padding: 14px 0; border-bottom: 1px solid #393939; }
 .quick-info div:last-child { border-bottom: 0; }
 .quick-info span { color: #808080; font-size: 8px; letter-spacing: 1.25px; }
-.quick-info strong { color: #d7d7d7; font-size: 11px; font-weight: 500; }
+.quick-info strong { color: #d7d7d7; font-size: 11px; font-weight: 500; overflow-wrap: anywhere; }
 .progress-area { margin-top: 15px; }
 .progress-copy { display: flex; justify-content: space-between; margin-bottom: 7px; font-size: 10px; }
 .progress-copy span, .progress-area p { color: #929292; }
@@ -290,6 +298,9 @@ h1 { margin: 4px 0 0; font-family: "Arial Narrow", "Segoe UI", sans-serif; font-
 .icon-button:hover { color: #fff; background: rgba(255, 255, 255, .05); }
 .icon-button.danger-text:hover { color: #f3a6a6; }
 .server-services { display: flex; flex-direction: column; justify-content: space-evenly; padding: 8px 12px; border-left: 1px solid #383838; }
+.server-services-optional { justify-content: center; gap: 5px; }
+.server-optional-note { color: #8e8e8e; font-size: 9px; line-height: 1.4; }
+.server-source-badge { display: inline-block; margin-top: 5px; padding: 2px 6px; border: 1px solid #41677a; border-radius: 2px; color: #8bc7e4; background: rgba(39, 125, 167, .16); font-size: 8px; letter-spacing: .6px; text-transform: uppercase; }
 .server-service { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; font-size: 9px; }
 .server-service span { color: #929292; }
 .service-value { display: flex; align-items: center; gap: 6px; color: #aaa; font-size: 8px; font-weight: 600; letter-spacing: .7px; text-transform: uppercase; }
@@ -306,8 +317,8 @@ h1 { margin: 4px 0 0; font-family: "Arial Narrow", "Segoe UI", sans-serif; font-
 .account-intro strong { font-size: 12px; }
 .account-intro p, .account-session p { margin: 4px 0 0; color: #898989; font-size: 9px; line-height: 1.5; }
 .account-card label, .server-dialog label { display: block; margin: 11px 0 5px; color: #aaa; font-size: 9px; }
-.account-card input, .server-dialog input:not([type="hidden"]) { width: 100%; height: 34px; padding: 0 10px; border: 1px solid #494949; border-radius: 2px; color: #eee; background: #202020; font: inherit; font-size: 11px; user-select: text; }
-.account-card input:focus, .server-dialog input:focus { border-color: #5c9ab8; outline: none; }
+.account-card input, .server-dialog input:not([type="hidden"]), .server-dialog select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid #494949; border-radius: 2px; color: #eee; background: #202020; font: inherit; font-size: 11px; user-select: text; }
+.account-card input:focus, .server-dialog input:focus, .server-dialog select:focus { border-color: #5c9ab8; outline: none; }
 .account-actions { display: flex; gap: 8px; margin-top: 16px; }
 .account-session h2 { margin: 10px 0 0; font-family: "Arial Narrow", "Segoe UI", sans-serif; font-size: 24px; font-weight: 400; }
 .account-session .secondary { margin-top: 18px; }

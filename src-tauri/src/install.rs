@@ -359,6 +359,326 @@ pub fn directory_file_bytes(path: &Path) -> InstallResult<u64> {
     Ok(total)
 }
 
+pub struct GithubInstallSpec {
+    pub repo: String,
+    pub tag: String,
+    pub title: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: u64,
+    pub asset_digest: Option<String>,
+    pub executable_candidates: Vec<String>,
+}
+
+pub fn write_github_launcher_manifest(
+    folder: &Path,
+    spec: &GithubInstallSpec,
+    executable: &str,
+    files: &HashSet<String>,
+) -> InstallResult<()> {
+    let installed_at = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(error_string)?;
+    let mut sorted: Vec<&String> = files.iter().collect();
+    sorted.sort();
+    let mut manifest = json!({
+        "managedBy": MANAGED_BY,
+        "launcherVersion": env!("OPENSHORES_LAUNCHER_VERSION"),
+        "installedAt": installed_at,
+        "distribution": "github",
+        "githubRepo": spec.repo,
+        "version": spec.tag,
+        "title": spec.title,
+        "assetName": spec.asset_name,
+        "executable": executable,
+        "files": sorted,
+    });
+    if let Some(digest) = &spec.asset_digest {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .insert("assetDigest".to_string(), json!(digest));
+    }
+    write_json(&folder.join(MANIFEST_FILE), &manifest)
+}
+
+fn safe_archive_file_name(name: &str) -> InstallResult<String> {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if base.is_empty()
+        || base.len() > 160
+        || base.starts_with('.')
+        || base.contains(['/', '\\', '\0'])
+    {
+        return Err("The GitHub release archive has an unsafe filename.".to_string());
+    }
+    Ok(base.to_string())
+}
+
+fn unwrap_single_directory(root: &Path) -> PathBuf {
+    let mut current = root.to_path_buf();
+    for _ in 0..3 {
+        let Ok(entries) = fs::read_dir(&current) else {
+            break;
+        };
+        let mut dirs = Vec::new();
+        let mut has_files = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                has_files = true;
+                break;
+            }
+        }
+        if !has_files && dirs.len() == 1 {
+            current = dirs.remove(0);
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn detect_root_executable(root: &Path) -> Option<String> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut exe_files = Vec::new();
+    #[cfg(unix)]
+    let mut unix_exec_files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") {
+            exe_files.push(name.to_string());
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let has_extension = path.extension().is_some();
+            let is_executable = entry
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if is_executable && !has_extension && !name.starts_with('.') {
+                unix_exec_files.push(name.to_string());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        unix_exec_files.sort();
+        if let Some(found) = unix_exec_files.into_iter().next() {
+            return Some(found);
+        }
+    }
+    exe_files.sort();
+    exe_files.into_iter().next()
+}
+
+pub fn locate_github_client_root(
+    unpacked: &Path,
+    candidates: &[String],
+) -> InstallResult<(PathBuf, String)> {
+    for candidate in candidates {
+        if let Some(folder) = chain::find_folder_with(unpacked, candidate) {
+            return Ok((folder, candidate.clone()));
+        }
+    }
+    let unwrapped = unwrap_single_directory(unpacked);
+    if let Some(detected) = detect_root_executable(&unwrapped) {
+        return Ok((unwrapped, detected));
+    }
+    Err(
+        "The GitHub release archive does not contain a recognizable client executable."
+            .to_string(),
+    )
+}
+
+fn directory_is_empty_or_missing(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+fn safe_tag_prefix(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "release".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+pub fn install_github_release(
+    report: &Report,
+    client: &Client,
+    spec: &GithubInstallSpec,
+    downloads_dir: &Path,
+    install_path: PathBuf,
+) -> InstallResult<String> {
+    let old_manifest = read_json::<Value>(&install_path.join(MANIFEST_FILE));
+    let fresh = directory_is_empty_or_missing(&install_path);
+    if !fresh && !is_managed_manifest(old_manifest.as_ref()) {
+        return Err(
+            "The selected folder holds files that are not managed by this launcher. Choose an empty folder, or uninstall the existing files first."
+                .to_string(),
+        );
+    }
+
+    let archive_name = safe_archive_file_name(&spec.asset_name)?;
+    let cached_archive_name = format!("{}-{archive_name}", safe_tag_prefix(&spec.tag));
+    let parent = install_path
+        .parent()
+        .ok_or_else(|| "The installation folder has no parent directory.".to_string())?;
+    fs::create_dir_all(parent).map_err(error_string)?;
+
+    let downloads = downloads_dir.to_path_buf();
+    fs::create_dir_all(&downloads).map_err(error_string)?;
+
+    let expected_sha256 = spec
+        .asset_digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"));
+
+    let to_download = bytes_to_download(&downloads, &cached_archive_name, spec.asset_size);
+    require_free_space(&downloads, to_download + SPACE_MARGIN, "for the download")?;
+    let to_extract = spec.asset_size.saturating_mul(3);
+    require_free_space(parent, to_extract + SPACE_MARGIN, "to install the game")?;
+
+    let token = unique_token();
+    let work = parent.join(format!(".openshores-staging-{token}"));
+    let backup_path = parent.join(format!(".openshores-backup-{token}"));
+    let mut backup_active = false;
+    let mut downloaded_archive: Option<PathBuf> = None;
+
+    let result = (|| {
+        fs::create_dir_all(&work).map_err(error_string)?;
+        let destination = downloads.join(&cached_archive_name);
+        let already_complete = destination.is_file()
+            && (spec.asset_size == 0
+                || fs::metadata(&destination).map_err(error_string)?.len() == spec.asset_size)
+            && match expected_sha256 {
+                Some(sha) => chain::sha256_file(&destination)?.eq_ignore_ascii_case(sha),
+                None => false,
+            };
+
+        if !already_complete {
+            let partial = downloads.join(format!("{cached_archive_name}.part"));
+            download(
+                report,
+                client,
+                &spec.download_url,
+                &partial,
+                spec.asset_size,
+                &format!("Downloading {}", spec.title),
+                5.0,
+                65.0,
+            )?;
+            if let Some(sha) = expected_sha256 {
+                emit(report, "Verifying download", 67.0, format!("Checking {archive_name}..."));
+                if !chain::sha256_file(&partial)?.eq_ignore_ascii_case(sha) {
+                    let _ = fs::remove_file(&partial);
+                    return Err(format!("{archive_name} failed checksum verification. Try again."));
+                }
+            }
+            let _ = fs::remove_file(&destination);
+            fs::rename(&partial, &destination).map_err(error_string)?;
+        }
+        downloaded_archive = Some(destination.clone());
+
+        emit(
+            report,
+            "Unpacking client",
+            70.0,
+            format!("Unpacking {archive_name}..."),
+        );
+        let unpacked = work.join("unpacked");
+        chain::extract_archive(&destination, &unpacked)?;
+
+        let (client_root, resolved_exe) =
+            locate_github_client_root(&unpacked, &spec.executable_candidates)?;
+
+        #[cfg(unix)]
+        if !resolved_exe.to_ascii_lowercase().ends_with(".exe") {
+            use std::os::unix::fs::PermissionsExt;
+            let exe_path = client_root.join(&resolved_exe);
+            let metadata = fs::metadata(&exe_path).map_err(error_string)?;
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(permissions.mode() | 0o755);
+            fs::set_permissions(&exe_path, permissions).map_err(error_string)?;
+        }
+
+        emit(
+            report,
+            "Finishing",
+            92.0,
+            "Putting the new version in place...",
+        );
+        let files = chain::list_relative_files(&client_root)?;
+        if !fresh {
+            chain::carry_over(
+                &install_path,
+                &client_root,
+                manifest_files(old_manifest.as_ref()).as_ref(),
+            )?;
+        }
+        write_github_launcher_manifest(&client_root, spec, &resolved_exe, &files)?;
+
+        if install_path.exists() {
+            fs::rename(&install_path, &backup_path).map_err(|error| {
+                format!(
+                    "The game folder is in use and could not be replaced ({error}). Close anything open in it and try again."
+                )
+            })?;
+            backup_active = true;
+        }
+        fs::rename(&client_root, &install_path).map_err(error_string)?;
+        if backup_active {
+            backup_active = false;
+            let _ = fs::remove_dir_all(&backup_path);
+        }
+        emit(
+            report,
+            "Ready to play",
+            100.0,
+            format!("{} is installed.", spec.title),
+        );
+        Ok(resolved_exe)
+    })();
+
+    if result.is_err() && backup_active && backup_path.exists() && !install_path.exists() {
+        let _ = fs::rename(&backup_path, &install_path);
+    }
+    let _ = fs::remove_dir_all(&work);
+    if result.is_ok() {
+        if let Some(archive) = downloaded_archive {
+            let _ = fs::remove_file(archive);
+        }
+    }
+    result
+}
+
 pub fn install(
     report: &Report,
     access: &Site,

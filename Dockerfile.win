@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+FROM messense/cargo-xwin:latest AS builder
+WORKDIR /app
+ENV XWIN_CACHE_DIR=/cache/xwin
+ENV CFLAGS_x86_64_pc_windows_msvc="/MT"
+ENV CXXFLAGS_x86_64_pc_windows_msvc="/MT"
+
+COPY package.json rust-toolchain.toml ./
+COPY build ./build
+COPY assets ./assets
+COPY resources ./resources
+COPY src ./src
+COPY src-tauri ./src-tauri
+
+WORKDIR /app/src-tauri
+RUN rustup target add x86_64-pc-windows-msvc
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/cache/xwin \
+    --mount=type=cache,id=launcher-target-mt,target=/app/src-tauri/target \
+    cargo xwin build --release \
+      --target x86_64-pc-windows-msvc \
+      --features tauri/custom-protocol && \
+    mkdir -p /out && \
+    cp /app/src-tauri/target/x86_64-pc-windows-msvc/release/openshores-launcher.exe /out/OpenShores-Launcher.exe
+
+FROM scratch AS export
+COPY --from=builder /out/OpenShores-Launcher.exe /OpenShores-Launcher.exe
