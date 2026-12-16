@@ -18,12 +18,24 @@ if (-not (Test-Path -LiteralPath $cargo)) { throw 'Rust is not installed. Instal
 if ($LASTEXITCODE -ne 0) { throw "Tauri build failed with exit code $LASTEXITCODE." }
 if (-not (Test-Path -LiteralPath $builtExecutable)) { throw "Tauri did not create $builtExecutable." }
 
+function Get-Sha256Hex([string]$Path) {
+    $resolved = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($resolved)
+    try {
+        return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
+}
+
 [System.IO.Directory]::CreateDirectory($distPath) | Out-Null
 [System.IO.File]::Copy($builtExecutable, $artifact, $true)
 $package = Get-Content -LiteralPath (Join-Path $projectRoot 'package.json') -Raw | ConvertFrom-Json
 $info = [ordered]@{
     version = $package.version
-    sha256  = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLower()
+    sha256  = (Get-Sha256Hex $artifact).ToLowerInvariant()
     size    = (Get-Item -LiteralPath $artifact).Length
     notes   = $Notes
 }
