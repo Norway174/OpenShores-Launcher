@@ -319,6 +319,7 @@ h1 { margin: 4px 0 0; font-family: "Arial Narrow", "Segoe UI", sans-serif; font-
 .account-card label, .server-dialog label { display: block; margin: 11px 0 5px; color: #aaa; font-size: 9px; }
 .account-card input, .server-dialog input:not([type="hidden"]), .server-dialog select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid #494949; border-radius: 2px; color: #eee; background: #202020; font: inherit; font-size: 11px; user-select: text; }
 .account-card input:focus, .server-dialog input:focus, .server-dialog select:focus { border-color: #5c9ab8; outline: none; }
+.server-dialog input:disabled, .server-dialog select:disabled { opacity: .55; cursor: not-allowed; }
 .account-actions { display: flex; gap: 8px; margin-top: 16px; }
 .account-session h2 { margin: 10px 0 0; font-family: "Arial Narrow", "Segoe UI", sans-serif; font-size: 24px; font-weight: 400; }
 .account-session .secondary { margin-top: 18px; }

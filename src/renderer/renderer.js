@@ -1176,18 +1176,27 @@ document.querySelectorAll('.nav-item').forEach(button => button.addEventListener
   }
 }));
 
+const DEFAULT_SERVER_IDS = new Set(['openshores', 'openshores-classic']);
+let serverDialogLocksUrls = false;
+
 function syncServerDialogFields() {
   const isGithub = $('#server-distribution').value === 'github';
   $('#server-github-field').classList.toggle('hidden', !isGithub);
   $('#server-executable-field').classList.toggle('hidden', !isGithub);
+  $('#server-distribution').disabled = serverDialogLocksUrls;
+  $('#server-github-repo').disabled = serverDialogLocksUrls;
+  $('#server-host').disabled = serverDialogLocksUrls;
   $('#server-host-label').textContent = isGithub ? 'Server address (optional)' : 'Server address';
   $('#server-host').placeholder = isGithub ? 'Optional (e.g. localhost or play.example.net)' : 'play.example.net';
-  $('#server-host-help').textContent = isGithub
-    ? 'Optional for GitHub servers. Leave blank to launch directly, or enter a host for optional status and login.'
-    : 'Enter a hostname without a path. Account requests use its base domain.';
+  $('#server-host-help').textContent = serverDialogLocksUrls
+    ? 'Default server URLs cannot be modified.'
+    : isGithub
+      ? 'Optional for GitHub servers. Leave blank to launch directly, or enter a host for optional status and login.'
+      : 'Enter a hostname without a path. Account requests use its base domain.';
 }
 
 function showServerDialog(server = null) {
+  serverDialogLocksUrls = DEFAULT_SERVER_IDS.has(server?.id);
   $('#server-edit-id').value = server?.id || '';
   $('#server-nickname').value = server?.nickname || '';
   $('#server-distribution').value = server?.distribution || 'github';

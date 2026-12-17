@@ -71,6 +71,7 @@ const DEFAULT_SERVER_HOST: &str = "openshores.net";
 const OLD_DEFAULT_SERVER_HOST: &str = "play.openshores.net";
 const DEFAULT_CLASSIC_SERVER_ID: &str = "openshores-classic";
 const DEFAULT_CLASSIC_SERVER_NAME: &str = "OpenShores Classic";
+const DEFAULT_CLASSIC_SERVER_HOST: &str = "classicshores.com";
 const DEFAULT_CLASSIC_GITHUB_REPO: &str = "Celarious/OpenShores-Classic";
 const WINE_NAME: &str = "wine";
 const DEFAULT_DARK_THEME: &str = "default-dark";
@@ -252,7 +253,7 @@ fn default_classic_server() -> ServerConfig {
     ServerConfig {
         id: DEFAULT_CLASSIC_SERVER_ID.to_string(),
         nickname: DEFAULT_CLASSIC_SERVER_NAME.to_string(),
-        host: String::new(),
+        host: DEFAULT_CLASSIC_SERVER_HOST.to_string(),
         distribution: DistributionMethod::Github,
         github_repo: Some(DEFAULT_CLASSIC_GITHUB_REPO.to_string()),
         executable: Some(default_classic_executable().to_string()),
@@ -749,6 +750,10 @@ fn seed_default_servers_in_config(config: &mut LauncherConfig, base_root: &Path)
             }
             if server.id == DEFAULT_SERVER_ID && server.executable.is_none() {
                 server.executable = Some(GAME_EXE.to_string());
+                changed = true;
+            }
+            if server.id == DEFAULT_CLASSIC_SERVER_ID && server.host.trim().is_empty() {
+                server.host = DEFAULT_CLASSIC_SERVER_HOST.to_string();
                 changed = true;
             }
             if server.id == DEFAULT_CLASSIC_SERVER_ID && server.executable.is_none() {
@@ -4331,6 +4336,7 @@ X: y"] {
         assert_eq!(servers[0].distribution, DistributionMethod::Server);
         assert_eq!(servers[1].id, DEFAULT_CLASSIC_SERVER_ID);
         assert_eq!(servers[1].nickname, DEFAULT_CLASSIC_SERVER_NAME);
+        assert_eq!(servers[1].host, DEFAULT_CLASSIC_SERVER_HOST);
         assert_eq!(servers[1].distribution, DistributionMethod::Github);
         assert_eq!(
             servers[1].github_repo.as_deref(),
