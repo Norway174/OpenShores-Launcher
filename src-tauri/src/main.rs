@@ -44,6 +44,9 @@ use std::os::windows::process::CommandExt;
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 #[cfg(target_os = "linux")]
+use std::ffi::{OsStr, OsString};
+
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 
 #[cfg(target_os = "linux")]
@@ -1524,8 +1527,61 @@ fn write_game_account_registry(
 }
 
 #[cfg(target_os = "linux")]
+const APPIMAGE_RUNTIME_ENV_VARS: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+
+#[cfg(target_os = "linux")]
+fn appimage_env_scrub_actions(
+    appdir: &Path,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> (Vec<OsString>, Vec<(OsString, OsString)>) {
+    let mut to_remove = Vec::new();
+    let mut to_set = Vec::new();
+    for (key, value) in vars {
+        if APPIMAGE_RUNTIME_ENV_VARS
+            .iter()
+            .any(|name| key.as_os_str() == OsStr::new(name))
+        {
+            to_remove.push(key);
+            continue;
+        }
+        let entries: Vec<PathBuf> = env::split_paths(&value).collect();
+        if !entries.iter().any(|entry| entry.starts_with(appdir)) {
+            continue;
+        }
+        let kept: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|entry| !entry.as_os_str().is_empty() && !entry.starts_with(appdir))
+            .collect();
+        if kept.is_empty() {
+            to_remove.push(key);
+        } else if let Ok(joined) = env::join_paths(kept) {
+            to_set.push((key, joined));
+        } else {
+            to_remove.push(key);
+        }
+    }
+    (to_remove, to_set)
+}
+
+#[cfg(target_os = "linux")]
+fn scrub_appimage_env(command: &mut Command) {
+    let Some(appdir) = env::var_os("APPDIR").filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let (to_remove, to_set) = appimage_env_scrub_actions(Path::new(&appdir), env::vars_os());
+    for key in to_remove {
+        command.env_remove(key);
+    }
+    for (key, value) in to_set {
+        command.env(key, value);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_wine_registry_command(wine: &Path, arguments: &[&str]) -> LauncherResult<()> {
-    let status = Command::new(wine)
+    let mut command = Command::new(wine);
+    scrub_appimage_env(&mut command);
+    let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -2164,6 +2220,11 @@ fn launch_game_sync(
         } else {
             Command::new(&executable)
         };
+
+        // Strip AppImage mount paths from the child environment so native clients
+        // and Wine resolve host system libraries instead of the launcher's bundled ones.
+        #[cfg(target_os = "linux")]
+        scrub_appimage_env(&mut command);
 
         if let Some(mode) = designer_mode {
             command.arg(designer_launch_argument(mode)?);
@@ -4581,4 +4642,84 @@ X: y"] {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_env_scrub_removes_mount_paths_and_preserves_host_entries() {
+        let appdir = Path::new("/tmp/.mount_OpenSh123456");
+        let vars = vec![
+            ("APPDIR", "/tmp/.mount_OpenSh123456"),
+            ("APPIMAGE", "/home/user/OpenShores-Launcher-amd64.AppImage"),
+            ("ARGV0", "./OpenShores-Launcher-amd64.AppImage"),
+            ("OWD", "/home/user"),
+            ("LD_LIBRARY_PATH", "/tmp/.mount_OpenSh123456/usr/lib:"),
+            (
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_OpenSh123456/usr/share:/usr/local/share:/usr/share",
+            ),
+            (
+                "PATH",
+                "/tmp/.mount_OpenSh123456/usr/bin:/usr/local/bin:/usr/bin",
+            ),
+            ("QT_PLUGIN_PATH", "/tmp/.mount_OpenSh123456/usr/plugins"),
+            ("GTK_PATH", "/tmp/.mount_OpenSh123456/usr/lib/gtk-3.0"),
+            (
+                "GIO_MODULE_DIR",
+                "/tmp/.mount_OpenSh123456/usr/lib/gio/modules",
+            ),
+            (
+                "WEBKIT_EXEC_PATH",
+                "/tmp/.mount_OpenSh123456/usr/lib/webkit2gtk-4.1",
+            ),
+            ("OTHER_LIB_PATH", "/tmp/.mount_OpenSh123456_other/usr/lib"),
+            ("DISPLAY", ":0"),
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/run/user/1000/bus",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+
+        let (removed, updated) = appimage_env_scrub_actions(appdir, vars);
+        let removed: Vec<String> = removed
+            .into_iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect();
+        let updated: HashMap<String, String> = updated
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+
+        for expected in [
+            "APPDIR",
+            "APPIMAGE",
+            "ARGV0",
+            "OWD",
+            "LD_LIBRARY_PATH",
+            "QT_PLUGIN_PATH",
+            "GTK_PATH",
+            "GIO_MODULE_DIR",
+            "WEBKIT_EXEC_PATH",
+        ] {
+            assert!(
+                removed.iter().any(|k| k == expected),
+                "expected {expected} to be removed, got {removed:?}"
+            );
+        }
+        assert_eq!(
+            updated.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/usr/local/share:/usr/share")
+        );
+        assert_eq!(
+            updated.get("PATH").map(String::as_str),
+            Some("/usr/local/bin:/usr/bin")
+        );
+        assert_eq!(updated.len(), 2);
+        assert!(!removed.iter().any(|k| k == "OTHER_LIB_PATH" || k == "DISPLAY" || k == "DBUS_SESSION_BUS_ADDRESS"));
+    }
 }
