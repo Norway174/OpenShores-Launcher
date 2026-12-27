@@ -630,23 +630,28 @@ function renderServers() {
 
 function renderAccount() {
   const server = connectedServer();
+  const isGithub = server?.distribution === 'github';
   const hasHost = !!server?.host?.trim();
   const tab = $('#account-tab');
-  tab.disabled = !server || !hasHost;
   const wrap = $('#account-tab-wrap');
-  wrap.classList.toggle('tooltip-enabled', !server || !hasHost);
-  wrap.dataset.tooltip = !server
-    ? 'Connect to a server first'
-    : !hasHost
-      ? 'No account host configured for this server'
-      : '';
-  if ((!server || !hasHost) && tab.classList.contains('active')) switchView('home');
+  wrap.classList.toggle('hidden', isGithub);
+  tab.classList.toggle('hidden', isGithub);
+  tab.disabled = !server || !hasHost || isGithub;
+  wrap.classList.toggle('tooltip-enabled', !isGithub && (!server || !hasHost));
+  wrap.dataset.tooltip = isGithub
+    ? ''
+    : !server
+      ? 'Connect to a server first'
+      : !hasHost
+        ? 'No account host configured for this server'
+        : '';
+  if ((!server || !hasHost || isGithub) && tab.classList.contains('active')) switchView('home');
   $('#account-server-copy').textContent = !server
     ? 'Connect to a server to continue.'
-    : !hasHost
-      ? `${server.nickname} uses direct GitHub releases without an account host.`
-      : server.distribution === 'github'
-        ? `Optional login for ${server.nickname} · ${server.host} (not required to download or play).`
+    : isGithub
+      ? `${server.nickname} uses GitHub Releases and does not use a launcher account.`
+      : !hasHost
+        ? `${server.nickname} does not have an account host configured.`
         : `Connected to ${server.nickname} · ${server.host}`;
   $('#account-login-title').textContent = server ? `Login to ${server.nickname}` : 'Login';
   $('#account-login-address').textContent = server?.host || '—';
